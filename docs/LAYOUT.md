@@ -7,7 +7,7 @@ Tier 1 change: digests unchanged, or it does not merge.
 ## The tree
 
 ```
-native/                  the engine (C++ / CUDA), reached through the C ABI alone
+native/                  the engine (C++ / CUDA), reached through the C ABI alone, and standalone Ascend M0 tests
   api/                   the C ABI: flashrt_train.h (π0.5), flashrt_lm.h (the language-model policy)
   core/                  model-agnostic machinery: tensors, arena, BLAS handles, collectives, optimizer, safetensors
   targets/<target>/      what the model-agnostic machinery takes from a card class: cuda_sm80 (A100 / A800), cuda_sm90 (H100 / H800); target.h selects the built one
@@ -99,14 +99,19 @@ It does not appear as a branch inside shared code: the sources read
 `target::` and `bundle::` values through the selecting headers
 (`native/targets/target.h`, `native/models/<model>/bundle.h`).
 
-The build is for one target, by default the class of
+The experimental `ascend_950pr` target is selected explicitly. Its
+[standalone M0 checks](USAGE.md#ascend-m0) exercise the loader and two linear
+forms. Its bundle declares the checkpoint profile only. The training
+schedules and their gates below are still specific to the full targets.
+
+The CUDA build is for one target, by default the class of
 `CMAKE_CUDA_ARCHITECTURES` (80: `cuda_sm80`, 90: `cuda_sm90`). A target
 without a directory is an error, never another target's choices taken
 silently; a card of a class without one runs an existing target's choices
 when the target is named (`-DFRT_TRAIN_TARGET=cuda_sm80` with the card's own
 architecture).
 
-The two targets are two pipelines through the same sources: each has its own
+The two CUDA targets are two pipelines through the same sources: each has its own
 `target.h` and its own bundle per model, a build holds one of them, and a
 value of one is never read by the other. `cuda_sm90` starts from
 `cuda_sm80`'s arithmetic values (the same computation; the bits are the

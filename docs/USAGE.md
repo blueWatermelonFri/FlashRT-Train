@@ -9,6 +9,10 @@ with. Paths are relative to the repository root; `$CKPT` is
 
 ## 1. Build
 
+For standalone Ascend 950PR checks, see [Ascend M0](#ascend-m0).
+
+### CUDA training engine
+
 Requirements: CUDA 12.x toolkit, CMake ≥ 3.24, a C++20 compiler, cuBLASLt and
 NCCL (both ship with the toolkit / the CUDA packages), Python ≥ 3.10 with
 `numpy` for the ctypes binding. The engine has no Python build dependency and
@@ -47,6 +51,38 @@ graph was dropped, the prefix's rows; for the language-model policy
 `FRT_TRAIN_LM_DUMP_STREAM`, `FRT_TRAIN_LM_DUMP_ADJOINT`,
 `FRT_TRAIN_LM_DUMP_GRADS`, `FRT_TRAIN_LM_FORWARD_INJECT`,
 `FRT_TRAIN_LM_INJECT_ADJOINT`). None changes what is computed.
+
+### Ascend M0
+
+This build runs two standalone checks on logical device 0. It needs CMake
+3.24 or newer, a C++20 compiler and a CANN development installation with
+AscendCL and ACLNN (tested with CANN 9.2.2). Start in a shell with the CANN
+environment loaded. Pass `-DFRT_TRAIN_CANN_ROOT=<root>` for the installation containing
+`include/` and `lib64/` if `ASCEND_HOME_PATH` does not already point there.
+
+```bash
+cmake -S native -B build-ascend -DFRT_TRAIN_TARGET=ascend_950pr \
+  -DFRT_TRAIN_PI05_CHECKPOINT="$CKPT"
+cmake --build build-ascend -j 2
+ctest --test-dir build-ascend -V
+```
+
+With the public checkpoint, expect four passing tests. CTest runs each
+executable with `FRT_TRAIN_ASCEND_FP32_MODE` set to 0 and 4 (ACLNN
+`cubeMathType` for FP32). BF16 always uses 0. Running a binary directly
+defaults to mode 0. The target checks the device name at startup.
+
+- `test_ascend_linear` checks the two projection shapes against a double
+  precision reference, rejects a shifted output and exercises invalid inputs.
+- `test_weights_load` loads the public checkpoint in the `openpi_bf16`
+  profile, checks the tied embedding and four parameter round trips, and
+  compares the FP32 projection with bias and the BF16 projection without
+  bias against the same error bounds used on CUDA.
+
+Omit the checkpoint option in a fresh build directory to run just the two
+synthetic tests. The binaries own the AscendCL lifecycle and use one host
+thread and one stream. This build needs no CUDA toolkit or Python. It
+provides no training step, C ABI, Python binding, shadow weights or replay.
 
 ## 2. Hosts
 

@@ -17,11 +17,15 @@ struct cublasLtContext;
 
 namespace flashrt_train {
 
-// cuBLASLt wrapper. All shapes are row-major (PyTorch layout). Descriptors, layouts and heuristic algorithms are
-// cached per call signature.
+// Row-major (PyTorch layout). The M0-only build exposes just the two linear entry points.
+// The full cuBLASLt implementation caches descriptors, layouts and algorithms per call signature.
 class Blas {
  public:
+#ifdef FRT_TRAIN_M0_ONLY
+  Blas();
+#else
   explicit Blas(size_t workspace_bytes = 64u << 20);
+#endif
   ~Blas();
   Blas(const Blas&) = delete;
   Blas& operator=(const Blas&) = delete;
@@ -35,6 +39,7 @@ class Blas {
     linear(DType::BF16, x, weight, bias, y, n, in_features, out_features);
   }
 
+#ifndef FRT_TRAIN_M0_ONLY
   // Strided-batched row-major C[i] = alpha * op(A[i]) * op(B[i]) + beta * C[i]; operands and C in `dtype`, fp32 compute.
   // a_rows/a_cols and b_rows/b_cols are the stored (untransposed) shapes of one batch element.
   void matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
@@ -212,6 +217,7 @@ class Blas {
   std::vector<DeviceBuffer> retired_workspaces_;
   DeviceBuffer tune_out_;  // autotune: scratch output when the call accumulates into its output
   std::map<std::pair<PlanKey, int64_t>, std::unique_ptr<Plan>> plans_;  // by call shape and rows per sample
+#endif
 };
 
 }  // namespace flashrt_train

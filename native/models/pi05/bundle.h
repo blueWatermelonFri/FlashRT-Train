@@ -5,6 +5,8 @@
 #include "models/pi05/targets/cuda_sm80/bundle.h"
 #elif defined(FRT_TRAIN_TARGET_CUDA_SM90)
 #include "models/pi05/targets/cuda_sm90/bundle.h"
+#elif defined(FRT_TRAIN_TARGET_ASCEND_950PR)
+#include "models/pi05/targets/ascend_950pr/bundle.h"
 #else
 #error "π0.5 has no bundle for this target: native/models/pi05/targets/<target>/bundle.h"
 #endif

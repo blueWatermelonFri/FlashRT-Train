@@ -1,4 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
+# The standalone Ascend tests must configure without probing a CUDA compiler.
+if(FRT_TRAIN_TARGET STREQUAL "ascend_950pr")
+  project(flashrt_train_native LANGUAGES CXX)
+  include(targets/ascend_950pr/m0.cmake)
+  return()
+endif()
+
 project(flashrt_train_native LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
