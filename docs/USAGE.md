@@ -9,7 +9,7 @@ with. Paths are relative to the repository root; `$CKPT` is
 
 ## 1. Build
 
-For standalone Ascend 950PR checks, see [Ascend M0](#ascend-m0).
+For standalone Ascend 950PR checks, see [Ascend checks](#ascend-checks).
 
 ### CUDA training engine
 
@@ -52,9 +52,9 @@ graph was dropped, the prefix's rows; for the language-model policy
 `FRT_TRAIN_LM_DUMP_GRADS`, `FRT_TRAIN_LM_FORWARD_INJECT`,
 `FRT_TRAIN_LM_INJECT_ADJOINT`). None changes what is computed.
 
-### Ascend M0
+### Ascend checks
 
-This build runs two standalone checks on logical device 0. It needs CMake
+This build runs four standalone checks on logical device 0. It needs CMake
 3.24 or newer, a C++20 compiler and a CANN development installation with
 AscendCL and ACLNN (tested with CANN 9.2.2). Start in a shell with the CANN
 environment loaded. Pass `-DFRT_TRAIN_CANN_ROOT=<root>` for the installation containing
@@ -67,22 +67,35 @@ cmake --build build-ascend -j 2
 ctest --test-dir build-ascend -V
 ```
 
-With the public checkpoint, expect four passing tests. CTest runs each
+With the public checkpoint, expect eight passing tests. CTest runs each
 executable with `FRT_TRAIN_ASCEND_FP32_MODE` set to 0 and 4 (ACLNN
 `cubeMathType` for FP32). BF16 always uses 0. Running a binary directly
 defaults to mode 0. The target checks the device name at startup.
 
 - `test_ascend_linear` checks the two projection shapes against a double
-  precision reference, rejects a shifted output and exercises invalid inputs.
+  precision reference, rejects a shifted output and checks BF16 bias rounding.
+- `test_ascend_matmul` checks transposed inputs, batched products, row pitch,
+  read-only broadcast, dX and dW, gradient accumulation and an FP32 output
+  from BF16 inputs. The implementation supports alpha 1 and beta 0 or 1.
+  It packs padded inputs on the device and writes only logical output
+  columns. Each batch entry is processed separately.
+- `test_ascend_action_head` starts from synthetic BF16 hidden states, checks
+  the FP32 projection, flow-matching losses and gradients through the cast,
+  and verifies the bias-gradient sum. It checks noising independently and
+  tests FP32 and BF16 masks with zero, 350 and 650 active entries. The
+  last case rounds its denominator to 648 under the BF16 mask contract.
+  These checks use exactly representable data for the unmasked case.
+  General reductions use CANN's accumulation order.
 - `test_weights_load` loads the public checkpoint in the `openpi_bf16`
   profile, checks the tied embedding and four parameter round trips, and
   compares the FP32 projection with bias and the BF16 projection without
   bias against the same error bounds used on CUDA.
 
-Omit the checkpoint option in a fresh build directory to run just the two
+Omit the checkpoint option in a fresh build directory to run just the six
 synthetic tests. The binaries own the AscendCL lifecycle and use one host
 thread and one stream. This build needs no CUDA toolkit or Python. It
-provides no training step, C ABI, Python binding, shadow weights or replay.
+covers isolated operations only. The full model step, optimizer, C ABI,
+Python binding, shadow weights and replay remain outside this build.
 
 ## 2. Hosts
 

@@ -17,11 +17,11 @@ struct cublasLtContext;
 
 namespace flashrt_train {
 
-// Row-major (PyTorch layout). The M0-only build exposes just the two linear entry points.
+// Row-major (PyTorch layout). The standalone build exposes the products without the CUDA plan controls.
 // The full cuBLASLt implementation caches descriptors, layouts and algorithms per call signature.
 class Blas {
  public:
-#ifdef FRT_TRAIN_M0_ONLY
+#ifdef FRT_TRAIN_STANDALONE_OPS
   Blas();
 #else
   explicit Blas(size_t workspace_bytes = 64u << 20);
@@ -39,7 +39,6 @@ class Blas {
     linear(DType::BF16, x, weight, bias, y, n, in_features, out_features);
   }
 
-#ifndef FRT_TRAIN_M0_ONLY
   // Strided-batched row-major C[i] = alpha * op(A[i]) * op(B[i]) + beta * C[i]; operands and C in `dtype`, fp32 compute.
   // a_rows/a_cols and b_rows/b_cols are the stored (untransposed) shapes of one batch element.
   void matmul(DType dtype, bool transpose_a, const void* a, int64_t a_rows, int64_t a_cols, bool transpose_b, const void* b,
@@ -70,6 +69,7 @@ class Blas {
   void linear_input_grad(DType dtype, const void* dy, const void* weight, void* dx, int64_t n, int64_t in_features, int64_t out_features,
                          float beta = 0.0f);
 
+#ifndef FRT_TRAIN_STANDALONE_OPS
   size_t cached_plans() const { return plans_.size(); }
   // The pinned algorithms (set_invariant), a line each: the operator (kind, operands' shapes in cuBLAS's column-major
   // terms, a linear's unit) and its algorithm's configuration (cuBLASLt's id, tile, stages, split-K, reduction scheme,

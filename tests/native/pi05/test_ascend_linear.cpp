@@ -1,5 +1,6 @@
 // Check the two M0 linear forms without a checkpoint. Compare every element
 // against the same fp64 reference and rounding bounds as test_weights_load.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -83,7 +84,20 @@ void check_linear(Blas& blas) {
   std::printf("[PASS] %s linear: %zu elements, shifted-column control rejected\n", dtype_name(dtype), y.size());
 
   if constexpr (bf16) {
-    expect_rejected("bf16 bias", [&] { blas.linear(dtype, dx.data(), dw.data(), db.data(), dy.data(), m, k, n); });
+    // A product rounded to BF16 before adding the bias loses this residual.
+    std::fill(x.begin(), x.end(), T{});
+    std::fill(w.begin(), w.end(), T{});
+    std::fill(b.begin(), b.end(), T{});
+    x[0] = w[0] = f32_to_bf16(129.f / 128);
+    b[0] = f32_to_bf16(-65.f / 64);
+    copy_host_to_device(dx.data(), x.data(), dx.nbytes());
+    copy_host_to_device(dw.data(), w.data(), dw.nbytes());
+    copy_host_to_device(db.data(), b.data(), db.nbytes());
+    blas.linear(dtype, dx.data(), dw.data(), db.data(), dy.data(), m, k, n);
+    copy_device_to_host(y.data(), dy.data(), dy.nbytes());
+    if (value(y[0]) != 0x1p-14 || value(y[n]) != -65. / 64 || value(y[1]) != 0)
+      throw std::runtime_error("BF16 bias broadcast or rounding mismatch");
+    std::puts("[PASS] BF16 bias added before rounding");
   } else {
     // Even if the check regresses, keep the aliased output inside its allocation.
     DeviceBuffer shared((y.size() + 1) * sizeof(T));

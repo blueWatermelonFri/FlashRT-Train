@@ -1,6 +1,7 @@
-#include "core/ascend.h"
-#include "core/cuda_buffer.h"
+#include "core/ascend_ops.h"
 #include "targets/target.h"
+
+#include <aclnnop/aclnn_copy.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -47,7 +48,7 @@ struct Runtime {
         throw std::runtime_error(std::string(target::kName) + " requires " + target::kSoc + ", got " + (soc ? soc : "unknown"));
       }
       check(aclrtCreateStream(&stream), "aclrtCreateStream");
-      std::fprintf(stderr, "M0 target=%s device=0 soc=%s fp32_mode=%d bf16_mode=%d\n", target::kName, soc, int(mode), int(target::kBf16Mode));
+      std::fprintf(stderr, "Standalone target=%s device=0 soc=%s fp32_mode=%d bf16_mode=%d\n", target::kName, soc, int(mode), int(target::kBf16Mode));
     } catch (...) {
       if (selected) cleanup(aclrtResetDevice(0), "aclrtResetDevice");
       cleanup(aclFinalize(), "aclFinalize");
@@ -112,6 +113,31 @@ void copy_host_to_device(void* dst, const void* src, size_t n) {
 }
 void copy_device_to_host(void* dst, const void* src, size_t n) {
   if (n) ascend::check(aclrtMemcpy(dst, n, src, n, ACL_MEMCPY_DEVICE_TO_HOST), "aclrtMemcpy D2H");
+}
+
+void copy_device_to_device(void* dst, const void* src, size_t n) {
+  if (n) ascend::check(aclrtMemcpy(dst, n, src, n, ACL_MEMCPY_DEVICE_TO_DEVICE), "aclrtMemcpy D2D");
+}
+
+void copy_device_to_device_2d(void* dst, size_t dp, const void* src, size_t sp, size_t width, size_t rows) {
+  if (!width || !rows) return;
+  if (!dst || !src || width > dp || width > sp) throw std::invalid_argument("invalid device copy pitch or pointer");
+  // CANN 9.2.2 rejects synchronous aclrtMemcpy2d with the device-to-device
+  // direction. Byte views keep the pitches explicit and leave padding untouched.
+  auto view = [&](const void* data, size_t pitch) {
+    constexpr size_t limit = std::numeric_limits<int64_t>::max();
+    if (pitch > limit || rows - 1 > (limit - width) / pitch) throw std::invalid_argument("device copy size overflow");
+    const int64_t shape[] = {int64_t(rows), int64_t(width)}, stride[] = {int64_t(pitch), 1};
+    const int64_t storage = int64_t((rows - 1) * pitch + width);
+    ascend::Tensor tensor(aclCreateTensor(shape, 2, ACL_UINT8, stride, 0, ACL_FORMAT_ND, &storage, 1, const_cast<void*>(data)), aclDestroyTensor);
+    if (!tensor) throw std::runtime_error("aclCreateTensor failed for pitched device copy");
+    return tensor;
+  };
+  auto from = view(src, sp), to = view(dst, dp);
+  uint64_t size = 0;
+  aclOpExecutor* exec = nullptr;
+  ascend::check(aclnnInplaceCopyGetWorkspaceSize(to.get(), from.get(), &size, &exec), "aclnnInplaceCopyGetWorkspaceSize");
+  ascend::run(exec, size, aclnnInplaceCopy, "aclnnInplaceCopy");
 }
 
 }  // namespace flashrt_train

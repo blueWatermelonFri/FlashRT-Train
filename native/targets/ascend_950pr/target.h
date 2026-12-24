@@ -3,7 +3,7 @@
 #include <cstdint>
 
 // Do not expose CUDA plan storage or training operations in this standalone build.
-#define FRT_TRAIN_M0_ONLY 1
+#define FRT_TRAIN_STANDALONE_OPS 1
 
 namespace flashrt_train::target {
 

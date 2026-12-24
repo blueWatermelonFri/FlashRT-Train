@@ -7,7 +7,7 @@ Tier 1 change: digests unchanged, or it does not merge.
 ## The tree
 
 ```
-native/                  the engine (C++ / CUDA), reached through the C ABI alone, and standalone Ascend M0 tests
+native/                  the engine (C++ / CUDA), reached through the C ABI alone, and standalone Ascend tests
   api/                   the C ABI: flashrt_train.h (π0.5), flashrt_lm.h (the language-model policy)
   core/                  model-agnostic machinery: tensors, arena, BLAS handles, collectives, optimizer, safetensors
   targets/<target>/      what the model-agnostic machinery takes from a card class: cuda_sm80 (A100 / A800), cuda_sm90 (H100 / H800); target.h selects the built one
@@ -100,8 +100,8 @@ It does not appear as a branch inside shared code: the sources read
 (`native/targets/target.h`, `native/models/<model>/bundle.h`).
 
 The experimental `ascend_950pr` target is selected explicitly. Its
-[standalone M0 checks](USAGE.md#ascend-m0) exercise the loader and two linear
-forms. Its bundle declares the checkpoint profile only. The training
+[standalone checks](USAGE.md#ascend-checks) exercise the loader, matrix
+products and an action head with its loss and backward. Its bundle declares the checkpoint profile only. The training
 schedules and their gates below are still specific to the full targets.
 
 The CUDA build is for one target, by default the class of
