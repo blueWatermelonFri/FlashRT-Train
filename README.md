@@ -11,6 +11,8 @@ FlashRT-Train is a native C++/CUDA execution engine for training and on-policy R
 
 The first training pipeline is π0.5. Its measured hosts are LeRobot and openpi (PyTorch and JAX). The language-model policy has its own support matrix. [π0.5](docs/PI05.md) · [Language models](docs/LM.md) · [Host integration](docs/HOSTS.md)
 
+The experimental [Ascend 950PR build](docs/USAGE.md#ascend-checks) runs single-device π0.5 supervised training with CANN. It supports the `openpi_bf16` profile, foreach AdamW and checkpoint resume through the native executable or NumPy binding.
+
 ## Training performance
 
 ![Full training step in milliseconds at batches 1, 4 and 8 on A800, A100, H100 PCIe, H100 SXM and H200](https://raw.githubusercontent.com/flashrt-project/FlashRT-assets/26bd7659ca124147122aebeb64a9628dc66fdbd1/FlashRT-Train/readme/flashrt-hardware-training.png)
