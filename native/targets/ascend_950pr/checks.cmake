@@ -22,21 +22,22 @@ foreach(header acl/acl.h aclnnop/aclnn_matmul.h aclnnop/aclnn_add.h aclnnop/acln
   endif()
 endforeach()
 
-# Compile just the device translation unit with BiSheng. Let its driver
+# Compile the device translation units with BiSheng. Let its driver
 # supply the Ascend C kernel registration and runtime link dependencies.
 find_program(FRT_TRAIN_BISHENG bisheng HINTS "${FRT_TRAIN_CANN_ROOT}/bin" "${FRT_TRAIN_CANN_ROOT}/compiler/ccec_compiler/bin" REQUIRED)
 set(simt "${CMAKE_CURRENT_BINARY_DIR}/libflashrt_train_simt${CMAKE_SHARED_LIBRARY_SUFFIX}")
 add_custom_command(OUTPUT "${simt}"
   COMMAND "${FRT_TRAIN_BISHENG}" -shared -fPIC -O2 -std=c++17 --enable-simt --npu-arch=dav-3510
-          --cce-ftz=false -ffp-contract=off "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ascend_optimizer.asc" -o "${simt}"
-  DEPENDS kernels/ascend_optimizer.asc kernels/ascend_optimizer.h
+          --cce-ftz=false -ffp-contract=off "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ascend_optimizer.asc"
+          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ascend_rows.asc" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ascend_softmax.asc" -o "${simt}"
+  DEPENDS kernels/ascend_math.h kernels/ascend_optimizer.asc kernels/ascend_optimizer.h kernels/ascend_rows.asc kernels/ascend_rows.h kernels/ascend_softmax.asc
   VERBATIM)
 add_custom_target(ascend_simt DEPENDS "${simt}")
 
 add_library(flashrt_train_ops STATIC
   core/tensor.cpp core/safetensors.cpp core/weights.cpp core/adapter.cpp core/optimizer.cpp
   core/ascend_buffer.cpp core/ascend_blas.cpp kernels/ascend_shadows.cpp
-  kernels/ascend_training.cpp kernels/ascend_optimizer.cpp models/pi05/flow_matching.cpp)
+  kernels/ascend_training.cpp kernels/ascend_optimizer.cpp kernels/ascend_rows.cpp models/pi05/flow_matching.cpp)
 add_dependencies(flashrt_train_ops ascend_simt)
 target_link_libraries(flashrt_train_ops PRIVATE "${simt}")
 target_include_directories(flashrt_train_ops PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -58,30 +59,45 @@ endforeach()
 
 set(tests "${CMAKE_CURRENT_SOURCE_DIR}/../tests/native")
 add_executable(test_weights_load "${tests}/pi05/test_m0_load.cpp")
-add_executable(test_ascend_linear "${tests}/pi05/test_ascend_linear.cpp")
-add_executable(test_ascend_matmul "${tests}/kernels/test_ascend_matmul.cpp")
-add_executable(test_ascend_action_head "${tests}/pi05/test_ascend_action_head.cpp")
-add_executable(test_ascend_optimizer "${tests}/kernels/test_ascend_optimizer.cpp")
-foreach(test test_weights_load test_ascend_linear test_ascend_matmul test_ascend_action_head test_ascend_optimizer)
+enable_testing()
+add_executable(test_reduction_order "${tests}/kernels/test_reduction_order.cpp")
+add_test(NAME ascend_reduction_order COMMAND test_reduction_order)
+set_tests_properties(ascend_reduction_order PROPERTIES RUN_SERIAL TRUE)
+set(ascend_checks test_reduction_order)
+foreach(check optimizer rows layer_norm softmax matmul)
+  add_executable(test_ascend_${check} "${tests}/kernels/test_ascend_${check}.cpp")
+  list(APPEND ascend_checks test_ascend_${check})
+endforeach()
+foreach(check linear action_head patch vision_attention)
+  add_executable(test_ascend_${check} "${tests}/pi05/test_ascend_${check}.cpp")
+  list(APPEND ascend_checks test_ascend_${check})
+endforeach()
+target_sources(test_ascend_patch PRIVATE "${tests}/pi05/ascend_patch_checkpoint.cpp")
+foreach(test test_weights_load ${ascend_checks})
   if(NOT test STREQUAL "test_weights_load")
     target_compile_options(${test} PRIVATE -Wall -Wextra)
   endif()
   target_link_libraries(${test} PRIVATE flashrt_train_ops)
   set_target_properties(${test} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
 endforeach()
-enable_testing()
-add_test(NAME ascend_optimizer COMMAND test_ascend_optimizer)
-set_tests_properties(ascend_optimizer PROPERTIES RUN_SERIAL TRUE)
-set(FRT_TRAIN_PI05_CHECKPOINT "" CACHE FILEPATH "Optional public pi05_base model.safetensors for the M0 tests")
+set(FRT_TRAIN_PI05_CHECKPOINT "" CACHE FILEPATH "Optional public pi05_base model.safetensors for M0 and the patch checks")
 if(FRT_TRAIN_PI05_CHECKPOINT)
   if(NOT EXISTS "${FRT_TRAIN_PI05_CHECKPOINT}" OR IS_DIRECTORY "${FRT_TRAIN_PI05_CHECKPOINT}")
     message(FATAL_ERROR "FRT_TRAIN_PI05_CHECKPOINT must point to a model.safetensors file")
   endif()
+  set(patch_args "${FRT_TRAIN_PI05_CHECKPOINT}")
 else()
   message(STATUS "No FRT_TRAIN_PI05_CHECKPOINT: CTest will only run the synthetic checks")
 endif()
 
+# These checks use no FP32 products, so cubeMathType has no effect.
+foreach(check optimizer rows layer_norm softmax vision_attention)
+  add_test(NAME ascend_${check} COMMAND test_ascend_${check})
+  set_tests_properties(ascend_${check} PROPERTIES RUN_SERIAL TRUE)
+endforeach()
 foreach(mode 0 4)
+  add_test(NAME ascend_patch_${mode} COMMAND test_ascend_patch ${patch_args})
+  set_tests_properties(ascend_patch_${mode} PROPERTIES ENVIRONMENT "FRT_TRAIN_ASCEND_FP32_MODE=${mode}" RUN_SERIAL TRUE)
   foreach(check linear matmul action_head)
     add_test(NAME ascend_${check}_${mode} COMMAND test_ascend_${check})
     set_tests_properties(ascend_${check}_${mode} PROPERTIES ENVIRONMENT "FRT_TRAIN_ASCEND_FP32_MODE=${mode}" RUN_SERIAL TRUE)

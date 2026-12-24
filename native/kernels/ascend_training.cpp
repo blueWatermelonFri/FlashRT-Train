@@ -98,16 +98,6 @@ DeviceBuffer residual(const DTensor& pi, const DTensor& actions, const float* no
 void cast_bf16_to_f32(const uint16_t* in, float* out, int64_t n) { ascend::cast(in, ACL_BF16, out, ACL_FLOAT, n); }
 void cast_f32_to_bf16(const float* in, uint16_t* out, int64_t n) { ascend::cast(in, ACL_FLOAT, out, ACL_BF16, n); }
 
-void sum_rows_accumulate(const DTensor& grad, const DTensor& accum, int64_t rows, int64_t cols, bool accumulate) {
-  require(grad, ascend::elements(rows, cols));
-  require(accum, cols);
-  if (grad.dtype != accum.dtype) throw std::invalid_argument("bias gradient dtype mismatch");
-  auto sum = scratch(cols);
-  sum_rows(grad, rows, cols, sum.data());
-  if (accumulate) ascend::add_to_product(sum.data(), accum.data, accum.data, accum.dtype, 1, cols, false);
-  else store(sum.data(), accum);
-}
-
 void blend_actions_noise(const DTensor& actions, const float* noise, const float* time, float a0, float a1, float n0, float n1,
                          const DTensor& out, int64_t per_sample) {
   const int64_t n = actions.numel();

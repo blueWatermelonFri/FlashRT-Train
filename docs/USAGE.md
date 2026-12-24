@@ -54,11 +54,11 @@ graph was dropped, the prefix's rows; for the language-model policy
 
 ### Ascend checks
 
-This build runs five standalone checks on logical device 0. It needs CMake
+This build runs eleven standalone checks on logical device 0. It needs CMake
 3.24 or newer, a C++20 compiler and a CANN development installation with
 AscendCL, ACLNN and BiSheng for Ascend C SIMT on `dav-3510` (CANN 9.2.2).
-Start in a shell with the CANN
-environment loaded. Pass `-DFRT_TRAIN_CANN_ROOT=<root>` for the installation containing
+Start in a shell with the CANN environment loaded.
+Pass `-DFRT_TRAIN_CANN_ROOT=<root>` for the installation containing
 `include/` and `lib64/` if `ASCEND_HOME_PATH` does not already point there.
 
 ```bash
@@ -68,8 +68,8 @@ cmake --build build-ascend -j 2
 ctest --test-dir build-ascend -V
 ```
 
-With the public checkpoint, expect nine passing tests. CTest runs the
-optimizer once and the other four executables with
+With the public checkpoint, expect sixteen passing tests. CTest runs the
+five checks that use FP32 matrix products with
 `FRT_TRAIN_ASCEND_FP32_MODE` set to 0 and 4 (ACLNN
 `cubeMathType` for FP32). BF16 always uses 0. Running a binary directly
 defaults to mode 0. The target checks the device name at startup.
@@ -87,8 +87,8 @@ defaults to mode 0. The target checks the device name at startup.
   tests FP32 and BF16 masks with zero, 350 and 650 active entries. The
   last case rounds its denominator to 648 under the BF16 mask contract.
   These checks use exactly representable data for the unmasked case.
-  General loss and bias reductions use CANN's accumulation order. The
-  head takes two default foreach AdamW steps. A fresh optimizer restores
+  The mask count uses CANN's accumulation order. The head takes two
+  default foreach AdamW steps. A fresh optimizer restores
   the first step's in-memory snapshot and repeats the clipped second step.
   Outputs, gradients, parameters and both moments must match bit for bit.
 - `test_ascend_optimizer` checks mixed and BF16-only clipping, frozen
@@ -99,15 +99,40 @@ defaults to mode 0. The target checks the device name at startup.
   Only group sums return to `FlatAdamW` for the final norms and coefficient.
   The update runs on the device. Fused and sharded optimizers are rejected
   at construction.
+- `test_ascend_rows` checks channel-first patches, FP32 and BF16 position
+  tables and ordered gradient sums. Bias and position gradients form FP32
+  partials over 32 successive rows and sum them in order. Accumulation
+  adds the previous gradient before the final dtype store.
+- `test_ascend_patch` exercises three synthetic cameras with exact products.
+  It checks the FP32 patch projection, bias and position sum, the BF16
+  cast and gradients from a supplied tower gradient. With the checkpoint
+  it also runs one synthetic image through the public patch embedding and
+  first LayerNorm. It checks the projection against a double precision
+  bound, then the cast and norm bitwise from the actual FP32 sum.
+- `test_ascend_layer_norm` checks the ordered FP32 statistics and BF16
+  forward and backward operations, including accumulation and the extra
+  BF16 rounding before a residual addition. It also checks RMSNorm with
+  FP32 weights and weight gradients.
+- `test_reduction_order` runs the original kernel suite for statistics,
+  column sums, LayerNorm, RMSNorm and softmax in both directions. The
+  combined norm calls compute the statistics and outputs in one launch.
+- `test_ascend_softmax` checks the BF16 forward and backward against a
+  host evaluation using device exponentials. It includes empty mask rows,
+  pitched storage and in-place gradients. A separate check compares the
+  exponentials with a double precision reference.
+- `test_ascend_vision_attention` runs split attention on synthetic Q, K
+  and V for 16 heads of width 72 and 256 tokens. Equal scores within
+  a row give exact probabilities while keeping nonzero query and key
+  gradients. This check omits the learned projections.
 - `test_weights_load` loads the public checkpoint in the `openpi_bf16`
   profile, checks the tied embedding and four parameter round trips, and
   compares the FP32 projection with bias and the BF16 projection without
   bias against the same error bounds used on CUDA.
 
-Omit the checkpoint option in a fresh build directory to run just the seven
+Omit the checkpoint option in a fresh build directory to run just the fourteen
 synthetic tests. The binaries own the AscendCL lifecycle and use one host
 thread and one stream. This build needs no CUDA toolkit or Python. It
-covers isolated operations only. The full model step, C ABI, Python binding,
+checks individual regions. The full vision tower, model step, C ABI, Python binding,
 shadow weights and policy replay remain outside this build.
 
 ## 2. Hosts
