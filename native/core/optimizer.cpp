@@ -12,6 +12,7 @@
 #include "kernels/kernels.h"
 #include "core/profile.h"
 #include "core/tensor.h"
+#include "targets/target.h"
 
 namespace flashrt_train {
 namespace {
@@ -140,6 +141,19 @@ bool FlatAdamW::owns(const ParamView& p) const {
 }
 
 FlatAdamW::FlatAdamW(ModelWeights& weights, const AdamWConfig& config) : weights_(weights), config_(config) {
+#ifdef FRT_TRAIN_ADAMW_FOREACH_ONLY
+  if (config.impl != AdamWImpl::kForeach || config.shards != 1 || config.shard != 0 || !config.owned.empty() || weights.has_shadows()) {
+    throw std::invalid_argument("FlatAdamW: only unsharded foreach without shadows is built for this target");
+  }
+  if (weights.params().empty()) throw std::invalid_argument("FlatAdamW: no parameters");
+  for (const auto& p : weights.params()) {
+    if (!p.in_graph) continue;
+    plan_index(p.dtype);
+    if (p.offset % dtype_size(p.dtype) || p.grad_offset % dtype_size(p.dtype)) {
+      throw std::invalid_argument("FlatAdamW: unaligned parameter or gradient for " + p.name);
+    }
+  }
+#endif
   if (config.owned.empty()) {
     owned_.push_back(shard_bounds(weights.grad_total_bytes(), config.shards, config.shard));
   } else {
@@ -271,6 +285,9 @@ FlatAdamW::FlatAdamW(ModelWeights& weights, const AdamWConfig& config) : weights
 }
 
 FlatAdamW::ClipResult FlatAdamW::clip(const DeviceBuffer& grads) {
+#ifdef FRT_TRAIN_ADAMW_FOREACH_ONLY
+  if (grads.nbytes() < weights_.grad_total_bytes()) throw std::invalid_argument("FlatAdamW::clip: short gradient buffer");
+#endif
   NvtxRange range("optimizer.clip");
   ClipResult result;
   std::array<std::vector<double>, 2> groups;
@@ -335,6 +352,7 @@ FlatAdamW::ClipResult FlatAdamW::clip(const DeviceBuffer& grads) {
 void FlatAdamW::update_range(DeviceBuffer& grads, size_t param_offset, size_t grad_offset, size_t nbytes, DType dtype) {
   const int64_t n = static_cast<int64_t>(nbytes / dtype_size(dtype));
   if (n <= 0) return;
+#ifndef FRT_TRAIN_ADAMW_FOREACH_ONLY
   if (config_.impl == AdamWImpl::kFusedFp32Master && dtype == DType::F32) {
     // an fp32 parameter under the fp32-master optimizer: updated in place with the same fused fp32 math (it is its own
     // master), fp32 moments in the state layout; the master slot is kept equal to it for readers of master()
@@ -357,7 +375,9 @@ void FlatAdamW::update_range(DeviceBuffer& grads, size_t param_offset, size_t gr
                              static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_, state_byte(grad_offset)))),
                              static_cast<uint16_t*>(static_cast<void*>(byte_at(exp_avg_sq_, state_byte(grad_offset)))), n, pending_grad_scale_, lr_, config_.beta1,
                              config_.beta2, config_.eps, config_.weight_decay, bias_correction1_, bias_correction2_sqrt_);
-  } else {
+  } else
+#endif
+  {
     kernels::adamw_step_foreach(dtype, param_base_ + param_offset, byte_at(grads, grad_offset), byte_at(exp_avg_, state_byte(grad_offset)),
                                 byte_at(exp_avg_sq_, state_byte(grad_offset)), n, pending_grad_scale_, lr_, config_.beta1, config_.beta2, config_.eps,
                                 config_.weight_decay, step_);
@@ -365,6 +385,9 @@ void FlatAdamW::update_range(DeviceBuffer& grads, size_t param_offset, size_t gr
 }
 
 void FlatAdamW::step_begin(double lr) {
+#ifdef FRT_TRAIN_ADAMW_FOREACH_ONLY
+  if (step_ < 0 || step_ == std::numeric_limits<int64_t>::max()) throw std::invalid_argument("FlatAdamW: invalid step count");
+#endif
   ++step_;
   lr_ = lr;
   bias_correction1_ = 1.0 - std::pow(config_.beta1, static_cast<double>(step_));
@@ -375,6 +398,17 @@ void FlatAdamW::step_begin(double lr) {
 // The update ranges overlapping [begin, end): the parameter and gradient layouts share their spacing inside a run, so a
 // sub-range shifts both offsets by the same amount.
 void FlatAdamW::update_bytes(DeviceBuffer& grads, size_t begin, size_t end) {
+#ifdef FRT_TRAIN_ADAMW_FOREACH_ONLY
+  if (begin > end || end > weights_.grad_total_bytes() || grads.nbytes() < end) {
+    throw std::invalid_argument("FlatAdamW::update_bytes: invalid gradient range");
+  }
+  for (const UpdateRange& r : update_ranges_) {
+    const size_t lo = std::max(begin, r.grad_offset), hi = std::min(end, r.grad_offset + r.nbytes);
+    if (lo < hi && (lo % dtype_size(r.dtype) || hi % dtype_size(r.dtype))) {
+      throw std::invalid_argument("FlatAdamW::update_bytes: unaligned gradient range");
+    }
+  }
+#endif
   for (const UpdateRange& r : update_ranges_) {
     const size_t lo = std::max(begin, r.grad_offset), hi = std::min(end, r.grad_offset + r.nbytes);
     if (lo >= hi) continue;
@@ -384,6 +418,9 @@ void FlatAdamW::update_bytes(DeviceBuffer& grads, size_t begin, size_t end) {
 }
 
 void FlatAdamW::step_finish(DeviceBuffer& grads) {
+#ifdef FRT_TRAIN_ADAMW_FOREACH_ONLY
+  if (grads.nbytes() < weights_.grad_total_bytes()) throw std::invalid_argument("FlatAdamW::step_finish: short gradient buffer");
+#endif
   NvtxRange range("optimizer.adamw");
   std::sort(updated_.begin(), updated_.end());
   for (const UpdateRange& r : update_ranges_) {
@@ -404,6 +441,9 @@ void FlatAdamW::step_finish(DeviceBuffer& grads) {
 }
 
 void FlatAdamW::step(DeviceBuffer& grads, double lr) {
+#ifdef FRT_TRAIN_ADAMW_FOREACH_ONLY
+  if (grads.nbytes() < weights_.grad_total_bytes()) throw std::invalid_argument("FlatAdamW::step: short gradient buffer");
+#endif
   step_begin(lr);
   step_finish(grads);
 }

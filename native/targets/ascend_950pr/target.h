@@ -2,8 +2,9 @@
 
 #include <cstdint>
 
-// Do not expose CUDA plan storage or training operations in this standalone build.
+// No CUDA plan storage or fused optimizers in this standalone build.
 #define FRT_TRAIN_STANDALONE_OPS 1
+#define FRT_TRAIN_ADAMW_FOREACH_ONLY 1
 
 namespace flashrt_train::target {
 

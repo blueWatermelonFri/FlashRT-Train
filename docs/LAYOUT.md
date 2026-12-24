@@ -101,7 +101,8 @@ It does not appear as a branch inside shared code: the sources read
 
 The experimental `ascend_950pr` target is selected explicitly. Its
 [standalone checks](USAGE.md#ascend-checks) exercise the loader, matrix
-products and an action head with its loss and backward. Its bundle declares the checkpoint profile only. The training
+products, foreach AdamW and an action head with its loss, backward and
+two-step resume check. Its bundle declares the checkpoint profile only. The training
 schedules and their gates below are still specific to the full targets.
 
 The CUDA build is for one target, by default the class of

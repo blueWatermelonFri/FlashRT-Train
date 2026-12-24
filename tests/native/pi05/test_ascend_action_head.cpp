@@ -2,12 +2,14 @@
 // The noised input is checked separately: the expert between it and the head is not run here.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
 
 #include "core/blas.h"
+#include "core/optimizer.h"
 #include "kernels/kernels.h"
 #include "models/pi05/flow_matching.h"
 
@@ -36,6 +38,59 @@ void check(const char* name, int index, double got, double expected, double tole
   throw std::runtime_error("action head mismatch");
 }
 
+void same_bits(const char* name, const std::vector<float>& got, const std::vector<float>& expected) {
+  if (got.size() != expected.size()) throw std::runtime_error("wrong size after resume");
+  for (size_t i = 0; i < got.size(); ++i) {
+    if (std::isfinite(got[i]) && !std::memcmp(&got[i], &expected[i], sizeof(float))) continue;
+    std::fprintf(stderr, "%s[%zu] after resume: got %a expected %a\n", name, i, got[i], expected[i]);
+    throw std::runtime_error("action head resume mismatch");
+  }
+}
+
+// The projection's FP32 weight, bias and moments are saved alongside the step.
+// The new optimizer gets its own allocations and builds its own plan.
+struct ParamState {
+  std::vector<float> value, m, v;
+};
+
+struct Head {
+  ModelWeights weights;
+  DeviceBuffer grads;
+  FlatAdamW adam;
+
+  Head(const std::vector<float>& w, const std::vector<float>& b, const AdamWConfig& config)
+      : weights(ModelWeights::from_host({{"action_out_proj.weight", {static_cast<int64_t>(b.size()), arch::kExpertDim}, w.data()},
+                                         {"action_out_proj.bias", {static_cast<int64_t>(b.size())}, b.data()}})),
+        grads(weights.grad_total_bytes()), adam(weights, config) {
+    zero_device(grads.data(), grads.nbytes());
+  }
+
+  DTensor param(int i) const {
+    const auto& p = weights.params().at(i);
+    return {weights.device_ptr(p), p.shape, p.dtype};
+  }
+
+  DTensor grad(int i) const {
+    const auto& p = weights.params().at(i);
+    return {static_cast<char*>(grads.data()) + p.grad_offset, p.shape, p.dtype};
+  }
+
+  DTensor moment(int i, int which) {
+    const auto& p = weights.params().at(i);
+    void* data = adam.state_data(which, p, 0);
+    if (!data || adam.state_nbytes(p) != p.nbytes) throw std::runtime_error("missing foreach state");
+    return {data, p.shape, p.dtype};
+  }
+
+  ParamState save(int i) { return {readback(param(i)), readback(moment(i, 0)), readback(moment(i, 1))}; }
+
+  void restore(int i, const ParamState& s) {
+    upload(param(i), s.value);
+    upload(moment(i, 0), s.m);
+    upload(moment(i, 1), s.v);
+  }
+};
+
 void run() {
   constexpr int B = 2, S = 50, A = 32, D = arch::kExpertDim, rows = B * S, count = rows * A;
   std::vector<DeviceBuffer> storage;
@@ -62,29 +117,48 @@ void run() {
   in.time = {0.25f, 0.75f};
   in.actions = alloc({B, S, A});
   in.noise = alloc({B, S, A});
-  const auto time = alloc({B}), xt = alloc({B, S, A}), pi = alloc({B, S, A}), loss = alloc({B, S, A}), dpi = alloc({B, S, A});
-  const auto h = alloc({B, S, D}, DType::BF16), x = alloc(h.shape), w = alloc({A, D}), b = alloc({A});
-  const auto dx = alloc(h.shape), dh = alloc(h.shape, DType::BF16), dw = alloc(w.shape), db = alloc(b.shape);
+  const auto time = alloc({B}), xt = alloc({B, S, A}), h = alloc({B, S, D}, DType::BF16);
   upload(in.actions, actions);
   upload(in.noise, noise);
   upload(time, in.time);
   upload(h, hidden);
-  upload(w, weights);
-  upload(b, bias);
 
   Blas blas;
   FlowMatchingObjective flow;
   flow.block_input(0, in, time, xt);
-  kernels::cast_bf16_to_f32(h.as<uint16_t>(), x.as<float>(), h.numel());
-  blas.linear(DType::F32, x.data, w.data, b.data, pi.data, rows, D, A);
-  flow.loss(in, {pi}, loss);
-  flow.loss_backward(in, {pi}, {dpi}, {}, {});
-  blas.linear_input_grad(DType::F32, dpi.data, w.data, dx.data, rows, D, A);
-  kernels::cast_f32_to_bf16(dx.as<float>(), dh.as<uint16_t>(), dx.numel());
-  blas.matmul(DType::F32, true, dpi.data, rows, A, false, x.data, rows, D, dw.data, 1);
-  upload(db, bias);  // nonzero initial contents must be overwritten on the first call
-  kernels::sum_rows_accumulate(dpi, db, rows, A, false);
+  const AdamWConfig config;
+  Head head(weights, bias, config);
+  struct Output { DTensor pi, loss, dpi, dx, dh; };
+  auto backward = [&](Head& model) {
+    const auto x = alloc(h.shape), pi = alloc(xt.shape), loss = alloc(xt.shape), dpi = alloc(xt.shape);
+    const auto dx = alloc(h.shape), dh = alloc(h.shape, DType::BF16);
+    const auto w = model.param(0), b = model.param(1), dw = model.grad(0), db = model.grad(1);
+    kernels::cast_bf16_to_f32(h.as<uint16_t>(), x.as<float>(), h.numel());
+    blas.linear(DType::F32, x.data, w.data, b.data, pi.data, rows, D, A);
+    flow.loss(in, {pi}, loss);
+    DTensor count_dev;
+    if (in.loss_mask.data) {
+      count_dev = alloc({1});
+      kernels::loss_mask_count(in.loss_mask, count_dev.as<float>());
+    }
+    flow.loss_backward(in, {pi}, {dpi}, in.loss_mask, count_dev);
+    blas.linear_input_grad(DType::F32, dpi.data, w.data, dx.data, rows, D, A);
+    kernels::cast_f32_to_bf16(dx.as<float>(), dh.as<uint16_t>(), dx.numel());
+    blas.matmul(DType::F32, true, dpi.data, rows, A, false, x.data, rows, D, dw.data, 1);
+    upload(db, bias);  // nonzero initial contents must be overwritten on the first call
+    kernels::sum_rows_accumulate(dpi, db, rows, A, false);
+    return Output{pi, loss, dpi, dx, dh};
+  };
+  auto update = [&](Head& model) {
+    const auto clip = model.adam.clip(model.grads);
+    model.adam.step(model.grads, lr_at(config, model.adam.steps()));
+    return clip;
+  };
+  const auto [pi, loss, dpi, dx, dh] = backward(head);
+  const auto dw = head.grad(0), db = head.grad(1);
   const auto first_db = readback(db);
+  const auto clip1 = update(head);
+  // Exercise accumulation only after the optimizer has consumed the single gradient.
   kernels::sum_rows_accumulate(dpi, db, rows, A, true);
   const auto second_db = readback(db);
   const auto noised = readback(xt), predicted = readback(pi), losses = readback(loss), gradients = readback(dpi);
@@ -126,14 +200,18 @@ void run() {
 
   // Keep 50 alternating rows, with different time positions in the two samples.
   // Both mask types use max(BF16(sum(mask)), 1), including the halfway case 650.
+  auto make_mask = [&](int width) {
+    std::vector<float> mask(count, 0.f);
+    for (int r = 0; r < rows; ++r)
+      if (r % 2 == r / S)
+        for (int a = 0; a < width; ++a) mask[r * A + a] = 1.f;
+    return mask;
+  };
   const auto denom = alloc({1});
   for (DType dtype : {DType::BF16, DType::F32}) {
     in.loss_mask = alloc(pi.shape, dtype);
     for (int width : {7, 13, 0}) {
-      std::vector<float> mask(count, 0.f);
-      for (int r = 0; r < rows; ++r)
-        if (r % 2 == r / S)
-          for (int a = 0; a < width; ++a) mask[r * A + a] = 1.f;
+      const auto mask = make_mask(width);
       if (dtype == DType::BF16) {
         std::vector<uint16_t> bits(count);
         for (int i = 0; i < count; ++i) bits[i] = f32_to_bf16(mask[i]);
@@ -155,6 +233,62 @@ void run() {
       std::printf("[PASS] %s mask active=%d denominator=%.0f gradients=%d\n", dtype_name(dtype), S * width, divisor, count);
     }
   }
+
+  const auto saved_w = head.save(0), saved_b = head.save(1);
+  const auto saved_steps = head.adam.steps();
+  check("saved steps", 0, saved_steps, 1);
+  check("unclipped scale", 0, clip1.coefficient, 1);
+  if (!(clip1.total_norm > 0 && clip1.total_norm < config.max_grad_norm) || saved_w.value == weights || saved_b.value == bias)
+    throw std::runtime_error("expected an unclipped first update of both tensors");
+
+  // Recompute all outputs and gradients on the updated parameters. The
+  // narrower mask now triggers clipping at the default max_grad_norm.
+  constexpr int active = 13;
+  in.loss_mask = alloc(pi.shape);
+  upload(in.loss_mask, make_mask(active));
+  const auto next = backward(head);
+  const auto clip2 = update(head);
+  check("continuous steps", 0, head.adam.steps(), 2);
+  if (!(clip2.total_norm > config.max_grad_norm && clip2.coefficient > 0 && clip2.coefficient < 1) || readback(next.loss) == losses)
+    throw std::runtime_error("expected a changed loss and a clipped second update");
+  check("clipped scale", 0, clip2.coefficient, float(config.max_grad_norm) / (clip2.total_norm + 1.e-6f));
+
+  Head resumed(weights, bias, config);
+  resumed.restore(0, saved_w);
+  resumed.restore(1, saved_b);
+  resumed.adam.set_steps(saved_steps);
+  const auto replay = backward(resumed);
+  const auto clip_resume = update(resumed);
+  check("resumed steps", 0, resumed.adam.steps(), 2);
+  check("total norm", 0, clip_resume.total_norm, clip2.total_norm);
+  check("fp64 norm", 0, clip_resume.total_norm_fp64, clip2.total_norm_fp64);
+  check("clip scale", 0, clip_resume.coefficient, clip2.coefficient);
+  same_bits("pi", readback(replay.pi), readback(next.pi));
+  same_bits("loss", readback(replay.loss), readback(next.loss));
+  same_bits("dPi", readback(replay.dpi), readback(next.dpi));
+  same_bits("dX", readback(replay.dx), readback(next.dx));
+  if (readback<uint16_t>(replay.dh) != readback<uint16_t>(next.dh)) throw std::runtime_error("BF16 dHidden after resume");
+  for (int i : {0, 1}) {
+    const auto actual = resumed.save(i), expected = head.save(i);
+    const auto& saved = i == 0 ? saved_w : saved_b;
+    if (expected.value == saved.value || expected.m == saved.m || expected.v == saved.v)
+      throw std::runtime_error("second update did not advance a parameter or moment");
+    const auto grad = readback(head.grad(i));
+    same_bits(i == 0 ? "dW" : "db", readback(resumed.grad(i)), grad);
+    same_bits(i == 0 ? "W" : "b", actual.value, expected.value);
+    same_bits("exp_avg", actual.m, expected.m);
+    same_bits("exp_avg_sq", actual.v, expected.v);
+    // The masked rows have zero new gradient. Default decay rounds to one,
+    // so losing the saved moments would leave these parameters unchanged.
+    bool moved = false;
+    for (size_t j = active * (i == 0 ? D : 1); j < grad.size(); ++j) {
+      check("masked gradient", j, grad[j], 0);
+      moved |= expected.value[j] != saved.value[j];
+    }
+    if (!moved) throw std::runtime_error("missing momentum update on masked rows");
+  }
+  std::printf("[PASS] action head foreach steps=2 norm=%.9g,%.9g scale=%.9g,%.9g resume bitwise (loss, gradients, params, m, v)\n",
+              clip1.total_norm, clip2.total_norm, clip1.coefficient, clip2.coefficient);
 }
 
 }  // namespace

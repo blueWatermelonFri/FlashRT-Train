@@ -77,7 +77,13 @@ int8_t fp32_mode() { return runtime().mode; }
 
 DeviceBuffer::DeviceBuffer(size_t nbytes) : nbytes_(nbytes), device_(0) {
   ascend::stream();
-  if (nbytes) ascend::check(aclrtMalloc(&ptr_, nbytes, ACL_MEM_MALLOC_NORMAL_ONLY), "aclrtMalloc");
+  // Normal pages alone can run out on the second flat allocation even
+  // with plenty of free HBM. Let CANN use huge pages for large buffers.
+  if (nbytes) {
+    const auto policy = nbytes >= (2u << 20) ? ACL_MEM_MALLOC_HUGE_FIRST : ACL_MEM_MALLOC_NORMAL_ONLY;
+    const int status = aclrtMalloc(&ptr_, nbytes, policy);
+    if (status) ascend::check(status, ("aclrtMalloc bytes=" + std::to_string(nbytes)).c_str());
+  }
 }
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept { *this = std::move(other); }
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
