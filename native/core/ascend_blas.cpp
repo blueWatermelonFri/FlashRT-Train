@@ -1,6 +1,7 @@
 #include "core/blas.h"
 #include "core/ascend_ops.h"
 
+#include <aclnnop/aclnn_addmm.h>
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_mm.h>
 
@@ -79,6 +80,21 @@ void product(DType dtype, DType out_dtype, bool ta, const void* a, Layout x, boo
     if (overlaps(c, c_size, a, a_size) || overlaps(c, c_size, b, b_size) || (bias && overlaps(c, c_size, bias, n * dest)))
       throw std::invalid_argument("output overlaps an input");
 
+    // A biased FP32 linear follows the host's addmm accumulation. Adding
+    // the bias to a finished matrix product can move a near-zero result
+    // by several BF16 codes when the expert consumes the projection.
+    if (bias && dtype == DType::F32) {
+      auto input = matrix(a, type, m, k), weight = matrix(b, type, n, k, true);
+      auto offset = matrix(bias, type, 1, n), result = matrix(c, output, m, n);
+      auto one = ascend::scalar(1);
+      uint64_t size = 0;
+      aclOpExecutor* executor = nullptr;
+      ascend::check(aclnnAddmmGetWorkspaceSize(offset.get(), input.get(), weight.get(), one.get(), one.get(), result.get(),
+                                               ascend::fp32_mode(), &size, &executor),
+                    "aclnnAddmmGetWorkspaceSize");
+      ascend::run(executor, size, aclnnAddmm, "aclnnAddmm");
+      return;
+    }
     const bool combine = bias || beta != 0;
     const bool wide = dtype == DType::BF16 && (combine || out_dtype == DType::F32);
     DeviceBuffer packed_a(x.scratch(item)), packed_b(w.scratch(item)), packed_c(y.scratch(dest));

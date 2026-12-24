@@ -7,10 +7,10 @@ Tier 1 change: digests unchanged, or it does not merge.
 ## The tree
 
 ```
-native/                  the engine (C++ / CUDA), reached through the C ABI alone, and standalone Ascend tests
+native/                  the engine (C++, CUDA or Ascend C), reached through the C ABI
   api/                   the C ABI: flashrt_train.h (π0.5), flashrt_lm.h (the language-model policy)
   core/                  model-agnostic machinery: tensors, arena, BLAS handles, collectives, optimizer, safetensors
-  targets/<target>/      what the model-agnostic machinery takes from a card class: cuda_sm80 (A100 / A800), cuda_sm90 (H100 / H800); target.h selects the built one
+  targets/<target>/      settings for the card class selected by target.h (cuda_sm80, cuda_sm90 or ascend_950pr)
   kernels/               every kernel, a file per family (elementwise, norm, softmax, attention, backward, optimizer, ...); kernels.h lists them
   models/pi05/           the π0.5 step and its policy schedule: the operation sequence, profiles, objectives
   models/qwen3_5/        the language-model policy: rollout, update, optimizer, vision tower
@@ -26,7 +26,7 @@ flashrt_train/           the Python side, all of it over the C ABI
   lm/                    the binding of flashrt_lm.h and the language-model policy's native pipeline (lm/rl/)
   hosts/<host>/          what a host's own loop needs: openpi, transformers, verl, vllm
 examples/                the entry scripts of π0.5's loops: LIBERO fine-tuning and evaluation, RECAP's stages
-tests/native/kernels/    kernel tests against host evaluations of the stated arithmetic: a GPU, no checkpoint
+tests/native/kernels/    kernel tests against host evaluations of the stated arithmetic on an accelerator without a checkpoint
 tests/native/pi05/       π0.5: the reference tests m0 to m3, the step's digest, the C ABI, the policy schedule
 tests/native/lm/         the language-model policy: rollout, update, optimizer, vision tower, shares
 tests/rl/  tests/hosts/  formula tests on the CPU
@@ -44,6 +44,7 @@ Where a task starts:
 
 | to | start at |
 |---|---|
+| run single-device π0.5 training on Ascend 950PR | [Ascend checks](USAGE.md#ascend-checks) for the build, executable and Python commands |
 | train π0.5 on a dataset without Python | `apps/train_pi05` over batches written by `flashrt_train/batches.py` ([USAGE.md](USAGE.md) § 8) |
 | hand a host's supervised step to the engine | `flashrt_train/native.py` (`Trainer.step`); for openpi's trainer, `flashrt_train/hosts/openpi/` ([HOSTS.md](HOSTS.md)) |
 | improve π0.5 on its own rollouts | `examples/ppo_libero.py` over `flashrt_train/rl/` ([RL.md](RL.md)) |
@@ -75,7 +76,7 @@ What each directory holds, what it does not, and what accepts a change to it.
 | `flashrt_train/lm/` | the binding of `flashrt_lm.h`, serving, the vision tower's host side; `lm/rl/` the language-model policy's loop ([LM.md](LM.md)) | engine internals, a tensor framework under the loop | `tools/lm/`; `tools/sandbox/gates.py`, tier lm |
 | `flashrt_train/hosts/<host>/` | host adapters and the production-form probe (`form.py`: backend, precision profile, optimizer implementation, clipping, batch, devices, sequence length, features, and a `verify()` against the launcher's real configuration) | private checkpoints, private data | the probe's own tests (`tests/hosts/`); `tools/hosts/openpi/adapter_check.py` |
 | `examples/` | arguments and wiring of a loop over the packages | algorithm code, measured numbers | a same-seed run equal, field for field, to the run before the change |
-| `tests/native/kernels/` | kernel-level tests, each with a negative control | checkpoints | GPU, no checkpoint |
+| `tests/native/kernels/` | kernel-level tests, each with a negative control | checkpoints | GPU or NPU, no checkpoint |
 | `tests/native/pi05/` | m0 load, m1 forward, m2 backward, m3 step, activation policy, partial forms, the step's digest, the C ABI, width invariance, the policy schedule's gates | timing | a public π0.5 checkpoint; m1 to m3 a reference dump |
 | `tests/native/lm/` | the language-model policy's rollout, update, optimizer, vision tower, shares; a trajectory written and replayed | timing | the small models of `tools/sandbox/make_lm_models.py`, or a checkpoint |
 | `tests/rl/`, `tests/hosts/` | closed-form tests of `flashrt_train/rl`, the form probe's tests | checkpoints, simulators | CPU |
@@ -90,8 +91,9 @@ What each directory holds, what it does not, and what accepts a change to it.
 
 ## Targets
 
-A target is a training hardware class named `<vendor>_<arch>`: `cuda_sm80`
-(A100 / A800), `cuda_sm90` (H100 / H800). The name appears in three places:
+A target is a training hardware class named `<vendor>_<arch>`. The targets
+are `cuda_sm80` (A100 / A800), `cuda_sm90` (H100 / H800) and the experimental
+`ascend_950pr` (Ascend 950PR). The name appears in three places:
 `native/targets/<target>/target.h` (what the model-agnostic machinery takes
 from the class), a model's bundle `native/models/<model>/targets/<target>/bundle.h`
 (what the class decides for the model), and the build's `-DFRT_TRAIN_TARGET=`.
@@ -99,12 +101,16 @@ It does not appear as a branch inside shared code: the sources read
 `target::` and `bundle::` values through the selecting headers
 (`native/targets/target.h`, `native/models/<model>/bundle.h`).
 
-The experimental `ascend_950pr` target is selected explicitly. Its
-[standalone checks](USAGE.md#ascend-checks) exercise the loader, matrix
-products, patch embedding, ordered LayerNorm and RMSNorm, split attention, foreach AdamW
-and an action head with its loss, backward and two-step resume check.
-Its bundle declares the checkpoint profile only. The training
-schedules and their gates below are still specific to the full targets.
+Select `ascend_950pr` explicitly for single-device π0.5 flow matching.
+The target's [build file](../native/targets/ascend_950pr/checks.cmake)
+selects the AscendCL runtime, ACLNN matrix products and Ascend C SIMT
+kernels. The [π0.5 bundle](../native/models/pi05/targets/ascend_950pr/bundle.h)
+selects the `openpi_bf16` profile, split attention, packed keys and separate
+gate and up projections. The [C ABI implementation](../native/api/ascend_train.cpp)
+uses the shared π0.5 step and foreach AdamW. The executable and NumPy
+binding both use that ABI. [Ascend checks](USAGE.md#ascend-checks) describes
+the supported configuration, kernel tests, two-step restore and executable
+comparison. Policy and multi-device schedules are outside this build.
 
 The CUDA build is for one target, by default the class of
 `CMAKE_CUDA_ARCHITECTURES` (80: `cuda_sm80`, 90: `cuda_sm90`). A target

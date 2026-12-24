@@ -16,6 +16,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from .device import Array
+
 ABI_VERSION = 22
 BF16, F32, I64 = 0, 1, 2
 _DTYPE_NAMES = {BF16: "bf16", F32: "f32", I64: "i64"}
@@ -233,6 +235,10 @@ def _load():
 
 def _device_ptr(t: Any) -> int:
     """Device address of a framework tensor (PyTorch data_ptr, or the CUDA array interface)."""
+    if isinstance(t, Array):
+        if t.trainer is None:
+            raise ValueError("host arrays cannot be passed as device tensors")
+        return t.data_ptr()
     if hasattr(t, "data_ptr"):
         if hasattr(t, "is_contiguous") and not t.is_contiguous():
             raise ValueError("tensors must be contiguous")
@@ -439,10 +445,32 @@ class Trainer:
         return m
 
     def _inputs(self, images: Sequence[Any], lang_tokens: Any, lang_masks: Any, actions: Any, actions_dtype: str, noise: Any,
-                time: Any | None, loss_mask: Any | None = None, dataset_id: Any | None = None, image_masks: Any | None = None):
+                time: Any | None, loss_mask: Any | None = None, dataset_id: Any | None = None, image_masks: Any | None = None,
+                *, policy: bool = False):
         if len(images) != self.cameras:
             raise ValueError(f"{self.cameras} camera images are required")
         batch = int(getattr(images[0], "shape")[0])
+        if batch < 1:
+            raise ValueError("empty image batch")
+        if actions_dtype not in ("bf16", "f32"):
+            raise ValueError("actions_dtype must be 'bf16' or 'f32'")
+        if any(isinstance(x, Array) for x in (*images, lang_tokens, actions, noise, loss_mask)):
+            # The framework-free host supplies raw device allocations. Check
+            # the layout before the ABI can read past an undersized view.
+            if not hasattr(self, "_action_width"):
+                info = _ParamInfo()
+                idx = self.param_index("model.action_out_proj.weight")
+                self._check(self._lib.frt_trainer_param_info(self._h, idx, ctypes.byref(info)))
+                self._action_width = int(info.shape[0])
+            action_shape = (batch, self.suffix_len, self._action_width)
+            for name, tensor, shape, dtype in (
+                ("lang_tokens", lang_tokens, (batch, self.text_tokens), np.int64),
+                ("actions", actions, action_shape, np.uint16 if actions_dtype == "bf16" else np.float32),
+                ("noise", noise, action_shape, np.float32),
+                ("loss_mask", loss_mask, action_shape, None),
+            ):
+                if isinstance(tensor, Array) and (tensor.shape != shape or (dtype and tensor.dtype != dtype)):
+                    raise ValueError(f"invalid {name} layout: {tensor.shape} {tensor.dtype}")
         inp = _Inputs()
         inp.batch = batch
         expected = (batch, 3, 224, 224) if self.image_frames == 1 else (batch, self.image_frames, 3, 224, 224)
@@ -450,6 +478,8 @@ class Trainer:
             shape = tuple(int(d) for d in getattr(images[i], "shape"))
             if shape != expected and not (self.image_frames == 1 and shape == (batch, 1, 3, 224, 224)):
                 raise ValueError(f"images[{i}] must be {expected} (bf16, [-1, 1]), got {shape}")
+            if isinstance(images[i], Array) and images[i].dtype != np.uint16:
+                raise ValueError("device.Array images must hold BF16 codes in uint16")
             inp.images[i] = _device_ptr(images[i])
         inp.lang_tokens = _device_ptr(lang_tokens)
         masks = _host_array(lang_masks, np.uint8)
@@ -457,10 +487,8 @@ class Trainer:
             raise ValueError(f"lang_masks must be [batch, {self.text_tokens}], got {masks.shape}")
         inp.lang_masks = masks.ctypes.data
         inp.actions = _device_ptr(actions)
-        if actions_dtype not in ("bf16", "f32"):
-            raise ValueError("actions_dtype must be 'bf16' or 'f32'")
         inp.actions_dtype = BF16 if actions_dtype == "bf16" else F32
-        inp.noise = _device_ptr(noise)
+        inp.noise = None if policy else _device_ptr(noise)
         times = None
         if time is not None:
             times = _host_array(time, np.float32)
@@ -469,7 +497,7 @@ class Trainer:
             inp.time = times.ctypes.data
         if loss_mask is not None:  # per-element loss weights (the host's padding mask), bf16 or f32 on the device
             dtype = str(getattr(loss_mask, "dtype", ""))
-            if "bfloat16" in dtype:
+            if "bfloat16" in dtype or (isinstance(loss_mask, Array) and loss_mask.dtype == np.uint16):
                 inp.loss_mask_dtype = BF16
             elif "float32" in dtype:
                 inp.loss_mask_dtype = F32
@@ -686,8 +714,7 @@ class Trainer:
         """The on-policy update's forward (a trainer created with objective="policy"): the training forward at the
         host's x and times, its velocity into `out` (device f32 [batch, suffix_len, action_dim]). The host forms its loss
         from it and calls `policy_backward` with d loss / d v; the inputs must stay alive until then."""
-        inp, keep = self._inputs(images, lang_tokens, lang_masks, x, x_dtype, x, time, None, dataset_id, image_masks)
-        inp.noise = None
+        inp, keep = self._inputs(images, lang_tokens, lang_masks, x, x_dtype, None, time, None, dataset_id, image_masks, policy=True)
         self._update_keep = (keep, images, lang_tokens, x)
         self._check(self._lib.frt_policy_forward(self._h, ctypes.byref(inp), ctypes.c_void_p(_device_ptr(out))))
         return out
@@ -832,6 +859,14 @@ class Trainer:
     def images_to_model(self, pixels: Any, images: Any, batch: int, height: int, width: int) -> None:
         """Views (device uint8 [batch, height, width, 3]) as the model's images (device bf16 [batch, 3, height, width]):
         ((u * (1 / 255)) * 2) - 1 in fp32 (the reciprocal rounded to fp32 first), rounded to bf16."""
+        count = int(batch) * int(height) * int(width) * 3
+        for name, value, dtype in (("pixels", pixels, np.uint8), ("images", images, np.uint16)):
+            if isinstance(value, Array):
+                _device_ptr(value)
+                if value.dtype != dtype or value.numel() < count:
+                    raise ValueError(f"invalid {name} buffer: need {count} values of {np.dtype(dtype)}")
+            elif isinstance(value, np.ndarray):
+                raise ValueError(f"{name} must live on the device")
         self._check(self._lib.frt_images_to_model(self._h, _opt_ptr(pixels), _opt_ptr(images), int(batch), int(height), int(width)))
 
     def flow_log_prob(self, v: Any, x: Any, x_next: Any, coef: Any, n: int, *, horizon: int, dims: int, rows: Any | None = None,

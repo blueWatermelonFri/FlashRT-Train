@@ -24,8 +24,8 @@ void cleanup(int status, const char* operation) noexcept {
   if (status != 0) std::fprintf(stderr, "%s failed during cleanup (%d)\n", operation, status);
 }
 
-// The standalone tests own AscendCL for the process lifetime. A host that
-// already owns an ACL context must not link this test-only runtime.
+// The trainer owns AscendCL on a single device for the process lifetime.
+// Hosts must run it separately from other ACL owners.
 struct Runtime {
   aclrtStream stream = nullptr;
   int8_t mode = target::kFp32Mode;
@@ -48,7 +48,7 @@ struct Runtime {
         throw std::runtime_error(std::string(target::kName) + " requires " + target::kSoc + ", got " + (soc ? soc : "unknown"));
       }
       check(aclrtCreateStream(&stream), "aclrtCreateStream");
-      std::fprintf(stderr, "Standalone target=%s device=0 soc=%s fp32_mode=%d bf16_mode=%d\n", target::kName, soc, int(mode), int(target::kBf16Mode));
+      std::fprintf(stderr, "Training target=%s device=0 soc=%s fp32_mode=%d bf16_mode=%d\n", target::kName, soc, int(mode), int(target::kBf16Mode));
     } catch (...) {
       if (selected) cleanup(aclrtResetDevice(0), "aclrtResetDevice");
       cleanup(aclFinalize(), "aclFinalize");
@@ -103,6 +103,26 @@ void DeviceBuffer::reset() {
   device_ = -1;
 }
 
+PinnedBuffer::PinnedBuffer(size_t nbytes) : nbytes_(nbytes) {
+  ascend::stream();
+  if (nbytes) ascend::check(aclrtMallocHost(&ptr_, nbytes), "aclrtMallocHost");
+}
+PinnedBuffer::PinnedBuffer(PinnedBuffer&& other) noexcept { *this = std::move(other); }
+PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
+  if (this != &other) {
+    reset();
+    ptr_ = std::exchange(other.ptr_, nullptr);
+    nbytes_ = std::exchange(other.nbytes_, 0);
+  }
+  return *this;
+}
+PinnedBuffer::~PinnedBuffer() { reset(); }
+void PinnedBuffer::reset() {
+  if (ptr_) ascend::cleanup(aclrtFreeHost(ptr_), "aclrtFreeHost");
+  ptr_ = nullptr;
+  nbytes_ = 0;
+}
+
 // Keep the existing loader and test entry points. Only a single stream is in use.
 size_t cuda_free_bytes() {
   ascend::stream();
@@ -123,6 +143,22 @@ void copy_device_to_host(void* dst, const void* src, size_t n) {
 
 void copy_device_to_device(void* dst, const void* src, size_t n) {
   if (n) ascend::check(aclrtMemcpy(dst, n, src, n, ACL_MEMCPY_DEVICE_TO_DEVICE), "aclrtMemcpy D2D");
+}
+
+void copy_bytes(void* dst, const void* src, size_t n) {
+  if (!n) return;
+  if (!dst || !src) throw std::invalid_argument("copy_bytes: null operand");
+  cuda_synchronize();
+  // aclrtMemcpy infers the direction from the two addresses. The kind
+  // parameter is reserved in CANN 9.2, and the copy itself has no stream.
+  if (dst != src) ascend::check(aclrtMemcpy(dst, n, src, n, ACL_MEMCPY_DEVICE_TO_DEVICE), "aclrtMemcpy");
+}
+
+void copy_host_to_device_async(void* dst, const void* src, size_t n) {
+  if (n) ascend::check(aclrtMemcpyAsync(dst, n, src, n, ACL_MEMCPY_HOST_TO_DEVICE, ascend::stream()), "aclrtMemcpyAsync H2D");
+}
+void copy_device_to_host_async(void* dst, const void* src, size_t n) {
+  if (n) ascend::check(aclrtMemcpyAsync(dst, n, src, n, ACL_MEMCPY_DEVICE_TO_HOST, ascend::stream()), "aclrtMemcpyAsync D2H");
 }
 
 void copy_device_to_device_2d(void* dst, size_t dp, const void* src, size_t sp, size_t width, size_t rows) {

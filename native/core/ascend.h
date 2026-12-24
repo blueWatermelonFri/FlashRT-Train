@@ -1,4 +1,4 @@
-// Internal to the standalone, single-device Ascend checks.
+// Internal to the single-device Ascend runtime.
 #pragma once
 
 #include <acl/acl.h>

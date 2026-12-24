@@ -14,27 +14,7 @@ namespace {
 using ascend::elements;
 static_assert(kReduceChunk == ascend::kRowChunk);
 
-struct Span {
-  const void* ptr;
-  size_t size;
-
-  Span(const void* p, int64_t n, size_t item) : ptr(p), size(ascend::bytes(n, item)) {
-    const auto address = reinterpret_cast<uintptr_t>(p);
-    if (!p || address % item) throw std::invalid_argument("null or unaligned row operand");
-    if (size > size_t(std::numeric_limits<ptrdiff_t>::max()) || size > std::numeric_limits<uintptr_t>::max() - address)
-      throw std::invalid_argument("row operand span overflow");
-  }
-  template <typename T>
-  Span(const T* p, int64_t n) : Span(p, n, sizeof(T)) {}
-
-  void separate(std::initializer_list<Span> others) const {
-    const auto a = reinterpret_cast<uintptr_t>(ptr);
-    for (const auto& other : others) {
-      const auto b = reinterpret_cast<uintptr_t>(other.ptr);
-      if (a <= b ? b - a < size : a - b < other.size) throw std::invalid_argument("overlapping row operands");
-    }
-  }
-};
+using ascend::Span;
 
 int64_t count(const DTensor& t) {
   int64_t n = 1;
@@ -119,6 +99,14 @@ void add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
   if (out != a) dst.separate({{a, n}});
   if (out != b) dst.separate({{b, n}});
   ascend::launch_table(ascend::stream(), true, a, b, out, n, n);
+  ascend::finish(__func__, n);
+}
+
+void add_f32(const float* a, const float* b, float* out, int64_t n) {
+  const Span dst(out, n);
+  if (out != a) dst.separate({{a, n}});
+  if (out != b) dst.separate({{b, n}});
+  ascend::launch_table(ascend::stream(), false, a, b, out, n, n);
   ascend::finish(__func__, n);
 }
 

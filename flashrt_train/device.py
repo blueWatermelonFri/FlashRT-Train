@@ -19,8 +19,6 @@ BF16 = np.dtype(np.uint16)
 
 
 class Array:
-    is_cuda = True
-
     def __init__(self, trainer, shape, dtype=np.float32, *, _address: int | None = None, _owner=None, _host=None):
         self.trainer, self.shape, self.dtype = trainer, tuple(int(s) for s in shape), np.dtype(dtype)
         self._owner, self._owns, self._host = _owner, False, _host
@@ -35,6 +33,10 @@ class Array:
 
     # ---- what the binding reads ----
     def data_ptr(self) -> int:
+        if not self._address or (self._owner is not None and not self._owner._address):
+            raise ValueError("array storage has been freed")
+        if self.trainer is not None and getattr(self.trainer, "_h", True) is None:
+            raise ValueError("array trainer has been closed")
         return self._address
 
     def numel(self) -> int:
@@ -59,7 +61,7 @@ class Array:
 
     def _view(self, shape, first_row: int, host) -> "Array":
         owner = self._owner if self._owner is not None else self
-        return Array(self.trainer, shape, self.dtype, _address=self._address + first_row * self._row_bytes(), _owner=owner, _host=host)
+        return Array(self.trainer, shape, self.dtype, _address=self.data_ptr() + first_row * self._row_bytes(), _owner=owner, _host=host)
 
     def __getitem__(self, key) -> "Array":
         """A view of rows of the leading dimension: an index, or a slice of step 1."""
@@ -81,7 +83,7 @@ class Array:
         if int(np.prod(shape, dtype=np.int64)) * self.dtype.itemsize != self.nbytes:
             raise ValueError(f"cannot view {self.shape} as {shape}")
         owner = self._owner if self._owner is not None else self
-        return Array(self.trainer, shape, self.dtype, _address=self._address, _owner=owner, _host=None if self._host is None else self._host.reshape(shape))
+        return Array(self.trainer, shape, self.dtype, _address=self.data_ptr(), _owner=owner, _host=None if self._host is None else self._host.reshape(shape))
 
     def first(self, n: int, shape) -> "Array":
         """A view of the first elements as `shape` (a buffer sized for the widest batch, used at a narrower one)."""
@@ -91,7 +93,7 @@ class Array:
             raise ValueError(f"{shape} does not fit in {self.shape}")
         owner = self._owner if self._owner is not None else self
         host = None if self._host is None else self._host.reshape(-1)[:count].reshape(shape)
-        return Array(self.trainer, shape, self.dtype, _address=self._address, _owner=owner, _host=host)
+        return Array(self.trainer, shape, self.dtype, _address=self.data_ptr(), _owner=owner, _host=host)
 
     # ---- host <-> device ----
     def set(self, host) -> "Array":
@@ -102,7 +104,7 @@ class Array:
         if self._host is not None:
             self._host[...] = a.reshape(self.shape)
         elif a.nbytes:
-            self.trainer.copy(self._address, a, a.nbytes)
+            self.trainer.copy(self.data_ptr(), a, a.nbytes)
         return self
 
     def numpy(self) -> np.ndarray:
@@ -111,7 +113,7 @@ class Array:
             return self._host.copy()
         out = np.empty(self.shape, dtype=self.dtype)
         if out.nbytes:
-            self.trainer.copy(out, self._address, out.nbytes)
+            self.trainer.copy(out, self.data_ptr(), out.nbytes)
         return out
 
     def copy_(self, src: "Array") -> "Array":
@@ -120,14 +122,14 @@ class Array:
         if self._host is not None:
             self._host[...] = src._host.reshape(self.shape)
         elif self.nbytes:
-            self.trainer.copy(self._address, src._address, self.nbytes)
+            self.trainer.copy(self.data_ptr(), src.data_ptr(), self.nbytes)
         return self
 
     def zero_(self) -> "Array":
         if self._host is not None:
             self._host[...] = 0
         elif self.nbytes:
-            self.trainer.zero(self._address, self.nbytes)
+            self.trainer.zero(self.data_ptr(), self.nbytes)
         return self
 
     # ---- rows by index ----

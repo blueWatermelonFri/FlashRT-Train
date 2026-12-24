@@ -13,6 +13,18 @@ using namespace internal;
 Step::Step(const ModelWeights& weights, Blas& blas, Arena& arena, const Config& config, const Objective& objective)
     : weights_(weights), blas_(blas), arena_(arena), config_(config), objective_(objective), blocks_(objective.blocks()), f32_stream_(config.profile == Profile::kF32MasterAutocast),
       text_len_(config.text_tokens) {
+#ifdef FRT_TRAIN_SPLIT_BF16_ONLY
+  if (config.profile != Profile::kOpenpiBf16 || blocks_ != 1 || config.image_frames != 1 || config.soft_prompt_tokens ||
+      fused_gate_up_setting() || aligned_key_pitch_setting() || padded_key_extent_setting() || backward_keys_padded_setting() ||
+      fp32_attention_logits_setting() || rope_phase_f64_setting() || geglu_logistic_setting() || gated_residual_one_rounding_setting() ||
+      bias_after_rounding_setting() || action_in_rounded_setting() || layer_norm_tree_setting() || rms_norm_tree_setting() ||
+      ada_norm_tree_setting() || patch_embed_bf16_setting() || time_path_ordered_setting() || action_tail_ordered_setting() ||
+      joint_attention_stated_setting() || fused_vision_attention_setting() || fused_temporal_attention_setting() ||
+      norm_backward_residual_setting() || bias_fold_setting() || softmax_backward_probs_out_setting() ||
+      geglu_backward_one_pass_setting() || gelu_backward_one_pass_setting() || kept_logits_last_setting() ||
+      joint_streams_hand_off_setting() || stated_probs_from_recompute_setting() || joint_rows_direct_setting())
+    throw std::invalid_argument("pi05 step: this build requires the split openpi_bf16 training schedule");
+#endif
   if (blocks_ < 1 || blocks_ > 2) throw std::runtime_error("pi05 step: an objective runs 1 or 2 suffix blocks");
   if (config_.text_tokens <= 0 || config_.suffix_len <= 0) throw std::runtime_error("pi05 step: text_tokens and suffix_len must be positive");
   if (config_.image_frames < 1 || config_.mem_attention_every < 1 || config_.mem_drop_after < 0 || config_.mem_drop_after > arch::kVisionLayers) {
@@ -1799,7 +1811,11 @@ void Step::prepare(const StepInputs& in, StepState& st, bool tables) {
     copy_device_to_host(tokens.data(), in.lang_tokens.data, tokens.size() * sizeof(int64_t));
     for (int64_t b = 0; b < B; ++b) std::copy_n(tokens.data() + b * config_.text_tokens, text_len_, kept.data() + b * text_len_);
     std::map<int64_t, std::vector<int64_t>> groups;
-    for (int64_t i = 0; i < BT; ++i) groups[kept[i]].push_back(i);
+    const auto vocabulary = weights_.get(kEmbed).shape.at(0);
+    for (int64_t i = 0; i < BT; ++i) {
+      if (kept[i] < 0 || kept[i] >= vocabulary) throw std::invalid_argument("language token id outside embedding vocabulary");
+      groups[kept[i]].push_back(i);
+    }
     st.embed_offsets.push_back(0);
     for (auto& [id, members] : groups) {
       st.embed_unique.push_back(id);

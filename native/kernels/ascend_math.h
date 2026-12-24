@@ -10,6 +10,47 @@ namespace {
 constexpr int kBlock = 256;
 uint32_t grid(int64_t blocks) { return uint32_t(blocks < 65535 ? blocks : 65535); }
 
+constexpr uint64_t kHidden = uint64_t(1) << 52;
+constexpr uint64_t kInf = uint64_t(2047) << 52;
+constexpr uint64_t kNaN = kInf | (kHidden >> 1);
+constexpr uint64_t kSign = uint64_t(1) << 63;
+
+// Add binary64 encodings. Keep guard, round and sticky bits until the one
+// ties-to-even rounding. Only the general range sum needs signed operands.
+template <bool Signed>
+__aicore__ inline uint64_t add64(uint64_t x, uint64_t y) {
+  const bool swap = (x & ~kSign) < (y & ~kSign);
+  const uint64_t a = swap ? y : x, b = swap ? x : y;
+  const uint64_t sign = a & kSign;
+  const uint64_t hi = a & ~kSign, lo = b & ~kSign;
+  if (hi >= kInf) return hi > kInf || (lo == kInf && a != b) ? kNaN : a;
+  if (!lo) return hi ? a : (a & b);
+  int e = int(hi >> 52), f = int(lo >> 52);
+  uint64_t u = ((hi & (kHidden - 1)) | (e ? kHidden : 0)) << 3;
+  uint64_t v = ((lo & (kHidden - 1)) | (f ? kHidden : 0)) << 3;
+  if (!e) e = 1;
+  if (!f) f = 1;
+  const int shift = e - f;
+  if (shift > 54) return a;
+  v = (v >> shift) | ((v & ((uint64_t(1) << shift) - 1)) != 0);
+  if (Signed && ((a ^ b) & kSign)) {
+    u -= v;
+    if (!u) return 0;
+    while (u < (kHidden << 3) && e > 1) {
+      u <<= 1;
+      --e;
+    }
+  } else {
+    u += v;
+    if (u >= (kHidden << 4)) {
+      u = (u >> 1) | (u & 1);
+      if (++e == 2047) return sign | kInf;
+    }
+  }
+  const uint64_t rounded = (u + 3 + ((u >> 3) & 1)) >> 3;
+  return sign | ((uint64_t(e - 1) << 52) + rounded);
+}
+
 // For a finite nonzero input return the unbiased exponent and put the
 // leading one at bit 23, including for a subnormal.
 __aicore__ inline int normalize32(uint32_t& m) {

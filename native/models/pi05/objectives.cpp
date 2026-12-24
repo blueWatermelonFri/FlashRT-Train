@@ -4,7 +4,10 @@
 #include <stdexcept>
 
 #include "models/pi05/flow_matching.h"
+#include "targets/target.h"
+#ifndef FRT_TRAIN_SPLIT_BF16_ONLY
 #include "models/pi05/policy_objective.h"
+#endif
 
 namespace flashrt_train {
 namespace pi05 {
@@ -13,7 +16,9 @@ namespace {
 std::map<std::string, ObjectiveFactory>& registry() {
   static std::map<std::string, ObjectiveFactory> factories = {
       {"flow_matching", [] { return std::unique_ptr<Objective>(new FlowMatchingObjective()); }},
+#ifndef FRT_TRAIN_SPLIT_BF16_ONLY
       {"policy", [] { return std::unique_ptr<Objective>(new PolicyObjective()); }},
+#endif
   };
   return factories;
 }

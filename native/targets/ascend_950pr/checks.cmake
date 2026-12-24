@@ -1,21 +1,17 @@
-# This build covers standalone primitives and the checkpoint loader. Avoid
-# a partial training library that a host could mistake for the full C ABI.
+# Single-device pi05 flow matching. No CUDA compiler, runtime or graph capture.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 option(FRT_TRAIN_BUILD_TESTS "Build the native tests and benchmarks" ON)
-if(NOT FRT_TRAIN_BUILD_TESTS)
-  message(FATAL_ERROR "ascend_950pr is an experimental test build. Set FRT_TRAIN_BUILD_TESTS=ON.")
-endif()
 set(FRT_TRAIN_CANN_ROOT "$ENV{ASCEND_HOME_PATH}" CACHE PATH "CANN installation containing include/ and lib64/")
 if(NOT FRT_TRAIN_CANN_ROOT)
   message(FATAL_ERROR "For ascend_950pr, source CANN's set_env.sh or set FRT_TRAIN_CANN_ROOT.")
 endif()
-message(STATUS "Target: ascend_950pr (standalone checks only), CANN: ${FRT_TRAIN_CANN_ROOT}")
+message(STATUS "Target: ascend_950pr (single-device openpi_bf16), CANN: ${FRT_TRAIN_CANN_ROOT}")
 
-foreach(header acl/acl.h aclnnop/aclnn_matmul.h aclnnop/aclnn_add.h aclnnop/aclnn_mm.h aclnnop/aclnn_cast.h
+foreach(header acl/acl.h aclnnop/aclnn_addmm.h aclnnop/aclnn_matmul.h aclnnop/aclnn_add.h aclnnop/aclnn_mm.h aclnnop/aclnn_cast.h
                aclnnop/aclnn_copy.h aclnnop/aclnn_mul.h aclnnop/aclnn_sub.h aclnnop/aclnn_div.h aclnnop/aclnn_clamp.h aclnnop/aclnn_reduce_sum.h)
   if(NOT EXISTS "${FRT_TRAIN_CANN_ROOT}/include/${header}")
     message(FATAL_ERROR "Missing ${header} under FRT_TRAIN_CANN_ROOT/include")
@@ -26,18 +22,24 @@ endforeach()
 # supply the Ascend C kernel registration and runtime link dependencies.
 find_program(FRT_TRAIN_BISHENG bisheng HINTS "${FRT_TRAIN_CANN_ROOT}/bin" "${FRT_TRAIN_CANN_ROOT}/compiler/ccec_compiler/bin" REQUIRED)
 set(simt "${CMAKE_CURRENT_BINARY_DIR}/libflashrt_train_simt${CMAKE_SHARED_LIBRARY_SUFFIX}")
+set(ascend_device_sources kernels/ascend_optimizer.asc kernels/ascend_rows.asc kernels/ascend_softmax.asc
+    kernels/ascend_activation.asc kernels/ascend_transformer.asc kernels/ascend_images.asc)
+list(TRANSFORM ascend_device_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 add_custom_command(OUTPUT "${simt}"
   COMMAND "${FRT_TRAIN_BISHENG}" -shared -fPIC -O2 -std=c++17 --enable-simt --npu-arch=dav-3510
-          --cce-ftz=false -ffp-contract=off "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ascend_optimizer.asc"
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ascend_rows.asc" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ascend_softmax.asc" -o "${simt}"
-  DEPENDS kernels/ascend_math.h kernels/ascend_optimizer.asc kernels/ascend_optimizer.h kernels/ascend_rows.asc kernels/ascend_rows.h kernels/ascend_softmax.asc
+          --cce-ftz=false -ffp-contract=off ${ascend_device_sources} -o "${simt}"
+  DEPENDS ${ascend_device_sources} kernels/ascend_math.h kernels/ascend_wide.h kernels/ascend_optimizer.h
+          kernels/ascend_rows.h kernels/ascend_activation.h kernels/ascend_transformer.h kernels/ascend_images.h
   VERBATIM)
 add_custom_target(ascend_simt DEPENDS "${simt}")
 
 add_library(flashrt_train_ops STATIC
   core/tensor.cpp core/safetensors.cpp core/weights.cpp core/adapter.cpp core/optimizer.cpp
-  core/ascend_buffer.cpp core/ascend_blas.cpp kernels/ascend_shadows.cpp
-  kernels/ascend_training.cpp kernels/ascend_optimizer.cpp kernels/ascend_rows.cpp models/pi05/flow_matching.cpp)
+  core/arena.cpp core/ascend_buffer.cpp core/ascend_blas.cpp kernels/ascend_shadows.cpp
+  kernels/ascend_training.cpp kernels/ascend_optimizer.cpp kernels/ascend_rows.cpp
+  kernels/ascend_activation.cpp kernels/ascend_transformer.cpp kernels/ascend_images.cpp kernels/ascend_unsupported.cpp
+  models/pi05/flow_matching.cpp models/pi05/objectives.cpp models/pi05/inputs.cpp models/pi05/step.cpp)
+set_target_properties(flashrt_train_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_dependencies(flashrt_train_ops ascend_simt)
 target_link_libraries(flashrt_train_ops PRIVATE "${simt}")
 target_include_directories(flashrt_train_ops PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -57,14 +59,30 @@ foreach(lib opapi opapi_nn opapi_math nnopbase ascendcl acl_rt)
   endif()
 endforeach()
 
-set(tests "${CMAKE_CURRENT_SOURCE_DIR}/../tests/native")
-add_executable(test_weights_load "${tests}/pi05/test_m0_load.cpp")
+add_library(flashrt_train SHARED api/ascend_train.cpp)
+target_link_libraries(flashrt_train PRIVATE flashrt_train_ops)
+target_include_directories(flashrt_train SYSTEM PRIVATE "${FRT_TRAIN_CANN_ROOT}/include")
+target_compile_options(flashrt_train PRIVATE -Wall -Wextra)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(flashrt_train PRIVATE "LINKER:--no-undefined")
+  set_target_properties(flashrt_train PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+endif()
+
+include(runtime/pi05.cmake)
+
+if(NOT FRT_TRAIN_BUILD_TESTS)
+  return()
+endif()
 enable_testing()
+set(tests "${CMAKE_CURRENT_SOURCE_DIR}/../tests/native")
+add_executable(test_forward_reference "${tests}/pi05/test_m1_forward.cpp")
+add_executable(test_step_reference "${tests}/pi05/test_m3_step.cpp")
+add_executable(test_weights_load "${tests}/pi05/test_m0_load.cpp")
 add_executable(test_reduction_order "${tests}/kernels/test_reduction_order.cpp")
 add_test(NAME ascend_reduction_order COMMAND test_reduction_order)
 set_tests_properties(ascend_reduction_order PROPERTIES RUN_SERIAL TRUE)
 set(ascend_checks test_reduction_order)
-foreach(check optimizer rows layer_norm softmax matmul)
+foreach(check buffer activation transformer images optimizer rows layer_norm softmax matmul)
   add_executable(test_ascend_${check} "${tests}/kernels/test_ascend_${check}.cpp")
   list(APPEND ascend_checks test_ascend_${check})
 endforeach()
@@ -73,15 +91,23 @@ foreach(check linear action_head patch vision_attention)
   list(APPEND ascend_checks test_ascend_${check})
 endforeach()
 target_sources(test_ascend_patch PRIVATE "${tests}/pi05/ascend_patch_checkpoint.cpp")
-foreach(test test_weights_load ${ascend_checks})
+foreach(test test_forward_reference test_step_reference test_weights_load ${ascend_checks})
   if(NOT test STREQUAL "test_weights_load")
     target_compile_options(${test} PRIVATE -Wall -Wextra)
   endif()
   target_link_libraries(${test} PRIVATE flashrt_train_ops)
   set_target_properties(${test} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
 endforeach()
-set(FRT_TRAIN_PI05_CHECKPOINT "" CACHE FILEPATH "Optional public pi05_base model.safetensors for M0 and the patch checks")
+set(FRT_TRAIN_PI05_CHECKPOINT "" CACHE FILEPATH "Optional public pi05_base model.safetensors for the loader, patch and training checks")
+add_executable(test_ascend_train "${tests}/pi05/test_ascend_train.cpp")
+target_compile_options(test_ascend_train PRIVATE -Wall -Wextra)
+target_include_directories(test_ascend_train PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_ascend_train PRIVATE flashrt_train)
+set_target_properties(test_ascend_train PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+add_test(NAME ascend_abi COMMAND test_ascend_train)
 if(FRT_TRAIN_PI05_CHECKPOINT)
+  add_test(NAME ascend_train COMMAND test_ascend_train "${FRT_TRAIN_PI05_CHECKPOINT}")
+  set_tests_properties(ascend_train PROPERTIES RUN_SERIAL TRUE)
   if(NOT EXISTS "${FRT_TRAIN_PI05_CHECKPOINT}" OR IS_DIRECTORY "${FRT_TRAIN_PI05_CHECKPOINT}")
     message(FATAL_ERROR "FRT_TRAIN_PI05_CHECKPOINT must point to a model.safetensors file")
   endif()
@@ -91,7 +117,7 @@ else()
 endif()
 
 # These checks use no FP32 products, so cubeMathType has no effect.
-foreach(check optimizer rows layer_norm softmax vision_attention)
+foreach(check buffer activation transformer images optimizer rows layer_norm softmax vision_attention)
   add_test(NAME ascend_${check} COMMAND test_ascend_${check})
   set_tests_properties(ascend_${check} PROPERTIES RUN_SERIAL TRUE)
 endforeach()

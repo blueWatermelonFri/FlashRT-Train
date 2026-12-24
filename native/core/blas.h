@@ -17,11 +17,11 @@ struct cublasLtContext;
 
 namespace flashrt_train {
 
-// Row-major (PyTorch layout). The standalone build exposes the products without the CUDA plan controls.
+// Row-major (PyTorch layout). The Ascend build exposes the products without the CUDA plan controls.
 // The full cuBLASLt implementation caches descriptors, layouts and algorithms per call signature.
 class Blas {
  public:
-#ifdef FRT_TRAIN_STANDALONE_OPS
+#ifdef FRT_TRAIN_NO_CUBLAS_PLANS
   Blas();
 #else
   explicit Blas(size_t workspace_bytes = 64u << 20);
@@ -69,7 +69,7 @@ class Blas {
   void linear_input_grad(DType dtype, const void* dy, const void* weight, void* dx, int64_t n, int64_t in_features, int64_t out_features,
                          float beta = 0.0f);
 
-#ifndef FRT_TRAIN_STANDALONE_OPS
+#ifndef FRT_TRAIN_NO_CUBLAS_PLANS
   size_t cached_plans() const { return plans_.size(); }
   // The pinned algorithms (set_invariant), a line each: the operator (kind, operands' shapes in cuBLAS's column-major
   // terms, a linear's unit) and its algorithm's configuration (cuBLASLt's id, tile, stages, split-K, reduction scheme,
@@ -138,6 +138,7 @@ class Blas {
   // FRT_TRAIN_GEMM_REFERENCE_WIDTH sets W at construction.
   void set_reference_width(int64_t samples);
   int64_t reference_width() const { return reference_width_; }
+#endif
   // The number of samples the calls that follow compute (a step sets it on entry; 0: unknown).
   void set_samples(int64_t samples) { samples_ = samples; }
   // The sample count of the calls inside a scope, restored on exit: a loop that runs a product over a few samples at a
@@ -153,6 +154,10 @@ class Blas {
     Blas& blas_;
     int64_t saved_;
   };
+#ifdef FRT_TRAIN_NO_CUBLAS_PLANS
+ private:
+  int64_t samples_ = 0;
+#else
   // The rows per sample the linears inside a scope are declared at, whatever row count they are called with: a pass
   // over part of a layout's rows (the policy schedule's prefix over the rows that hold tokens) runs the algorithms of
   // the whole layout, so what it computes for a row is what the whole pass computes for it. Without the declaration

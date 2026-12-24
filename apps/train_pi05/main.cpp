@@ -81,6 +81,7 @@ int run(int argc, char** argv) {
   if (steps <= 0) throw std::runtime_error("--steps must be positive");
   if ((state_every > 0 || args.has("--resume")) && state_dir.empty()) throw std::runtime_error("--state names the directory of the run's state");
 
+  if (set.height != 224 || set.width != 224) throw std::runtime_error("pi05 expects 224 x 224 images");
   frt_trainer_config config;
   frt_trainer_config_default(&config);
   const std::string profile = args.str("--profile", config.profile), adamw = args.str("--adamw", config.adamw);
@@ -112,6 +113,14 @@ int run(int argc, char** argv) {
 
   frt_trainer* trainer = nullptr;
   check(frt_trainer_create(&config, &trainer), "creating the trainer");
+  // The step gets raw pointers. Check the batch stride against the loaded
+  // action head before handing those pointers to the device.
+  frt_param_info head{};
+  const auto index = frt_trainer_param_index(trainer, "model.action_out_proj.weight");
+  if (index < 0 || frt_trainer_param_info(trainer, index, &head) || head.ndim != 2 || head.shape[0] != set.action_dim) {
+    frt_trainer_destroy(trainer);
+    throw std::runtime_error("batch action_dim does not match the checkpoint");
+  }
   int64_t first = 0;
   if (args.has("--resume")) {
     const Json extra = load_state(trainer, state_dir);

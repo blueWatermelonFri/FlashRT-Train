@@ -1,4 +1,4 @@
-// ACLNN helpers for the standalone single-stream backend. All shapes are
+// ACLNN helpers for the single-stream backend. All shapes are
 // views of packed row-major storage, including transposed inputs.
 #pragma once
 
@@ -9,6 +9,7 @@
 #include <aclnnop/aclnn_add.h>
 #include <aclnnop/aclnn_cast.h>
 
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -33,6 +34,28 @@ inline size_t bytes(int64_t count, size_t element) {
   if (count <= 0 || uint64_t(count) > std::numeric_limits<size_t>::max() / element) throw std::invalid_argument("matrix size overflow");
   return size_t(count) * element;
 }
+
+struct Span {
+  const void* ptr;
+  size_t size;
+
+  Span(const void* p, int64_t n, size_t item) : ptr(p), size(ascend::bytes(n, item)) {
+    const auto address = reinterpret_cast<uintptr_t>(p);
+    if (!p || address % item) throw std::invalid_argument("null or unaligned row operand");
+    if (size > size_t(std::numeric_limits<ptrdiff_t>::max()) || size > std::numeric_limits<uintptr_t>::max() - address)
+      throw std::invalid_argument("row operand span overflow");
+  }
+  template <typename T>
+  Span(const T* p, int64_t n) : Span(p, n, sizeof(T)) {}
+
+  void separate(std::initializer_list<Span> others) const {
+    const auto a = reinterpret_cast<uintptr_t>(ptr);
+    for (const auto& other : others) {
+      const auto b = reinterpret_cast<uintptr_t>(other.ptr);
+      if (a <= b ? b - a < size : a - b < other.size) throw std::invalid_argument("overlapping row operands");
+    }
+  }
+};
 
 inline Tensor matrix(const void* data, aclDataType dtype, int64_t rows, int64_t cols, bool transpose = false) {
   if (!data) throw std::invalid_argument("null tensor");

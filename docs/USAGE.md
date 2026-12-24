@@ -9,7 +9,8 @@ with. Paths are relative to the repository root; `$CKPT` is
 
 ## 1. Build
 
-For standalone Ascend 950PR checks, see [Ascend checks](#ascend-checks).
+For single-device π0.5 training on Ascend 950PR, see
+[Ascend checks](#ascend-checks).
 
 ### CUDA training engine
 
@@ -54,10 +55,14 @@ graph was dropped, the prefix's rows; for the language-model policy
 
 ### Ascend checks
 
-This build runs eleven standalone checks on logical device 0. It needs CMake
-3.24 or newer, a C++20 compiler and a CANN development installation with
-AscendCL, ACLNN and BiSheng for Ascend C SIMT on `dav-3510` (CANN 9.2.2).
-Start in a shell with the CANN environment loaded.
+The experimental `ascend_950pr` target builds the π0.5 supervised training
+step on logical device 0. It uses the `openpi_bf16` profile, flow matching,
+gradient clipping and foreach AdamW. The native executable and the NumPy
+binding use the same [C ABI](../native/api/flashrt_train.h).
+
+Start in a shell with the CANN environment loaded. The build needs CMake
+3.24 or newer, a C++20 compiler and the CANN 9.2.2 development tools with
+AscendCL, ACLNN and BiSheng for Ascend C SIMT on `dav-3510`.
 Pass `-DFRT_TRAIN_CANN_ROOT=<root>` for the installation containing
 `include/` and `lib64/` if `ASCEND_HOME_PATH` does not already point there.
 
@@ -65,15 +70,98 @@ Pass `-DFRT_TRAIN_CANN_ROOT=<root>` for the installation containing
 cmake -S native -B build-ascend -DFRT_TRAIN_TARGET=ascend_950pr \
   -DFRT_TRAIN_PI05_CHECKPOINT="$CKPT"
 cmake --build build-ascend -j 2
+export FRT_TRAIN_LIB="$PWD/build-ascend/libflashrt_train.so"
 ctest --test-dir build-ascend -V
 ```
 
-With the public checkpoint, expect sixteen passing tests. CTest runs the
-five checks that use FP32 matrix products with
-`FRT_TRAIN_ASCEND_FP32_MODE` set to 0 and 4 (ACLNN
-`cubeMathType` for FP32). BF16 always uses 0. Running a binary directly
-defaults to mode 0. The target checks the device name at startup.
+Keep `libflashrt_train_simt.so` beside `libflashrt_train.so`. The executable
+`build-ascend/train_pi05` needs neither Python nor CUDA. With
+`-DFRT_TRAIN_BUILD_TESTS=OFF`, CMake still builds the libraries and executable.
 
+**Training and resume.** Set `$RUN` to a fresh writable directory outside
+the repository. The following example generates two synthetic batches with
+Python 3.10+ and NumPy. To train on prepared data, supply a batch set in
+the format described in § 8. The first command after data preparation
+saves the run at step one. The second resumes to a total of two steps.
+
+```bash
+export PYTHONPATH="$PWD"
+mkdir -p "$RUN"
+python3 - "$RUN/batches" <<'PY'
+import sys
+from flashrt_train.batches import write_synthetic
+write_synthetic(sys.argv[1], batches=2, batch=1, cameras=3, text_tokens=200, images="u8")
+PY
+build-ascend/train_pi05 --checkpoint "$CKPT" --batches "$RUN/batches" \
+  --device 0 --arena-gib 16 --steps 1 --state "$RUN/state"
+build-ascend/train_pi05 --checkpoint "$CKPT" --batches "$RUN/batches" \
+  --device 0 --arena-gib 16 --steps 2 --state "$RUN/state" --resume
+```
+
+With both arena options left at zero, the trainer reserves at most 16 GiB
+for activations and leaves at least 1 GiB free. An explicit arena size
+takes priority. With only a nonzero margin, it reserves the free memory
+minus that margin. The examples use batch one. Parameters, gradients,
+optimizer state and CANN workspaces use additional device memory. A saved
+training state occupies about 20 GB on disk. Allow tens of gigabytes of
+additional scratch space for the executable comparison, which writes
+several states and an exported weights file.
+
+**Python checks.** The [trainer check](../tools/pi05/ascend_train_check.py)
+uploads three BF16 camera images per sample through `flashrt_train.device`
+and calls `flashrt_train.native.Trainer`. It saves the first step through
+`flashrt_train.train_state`, then compares a continuous second step with
+one resumed in a new trainer. It checks the loss, gradient norm, clip
+coefficient, step count and a SHA-256 digest of each parameter, gradient
+and moment. The [executable check](../tools/pi05/train_app_check.py)
+compares the executable and binding on the same batches, including the
+learning rates, exported weights, a resume and state interchange by CRC.
+
+```bash
+python3 tools/pi05/ascend_train_check.py --abi-only
+python3 tools/pi05/ascend_train_check.py --checkpoint "$CKPT" --dir "$RUN"
+TMPDIR="$RUN" python3 tools/pi05/train_app_check.py --checkpoint "$CKPT" \
+  --app build-ascend/train_pi05 --batch 1 --steps 2 --arena-gib 12
+```
+
+Add `--save-reference "$RUN/engine"` to the checkpoint invocation of
+`ascend_train_check.py` to keep the first batch, mean loss and pre-clip
+gradient shards. Add `--reference-only` to stop after that backward.
+These are engine outputs. A same-device host comparison requires a separate
+host run with the same inputs and the controls in
+[EQUIVALENCE.md](EQUIVALENCE.md).
+
+**Scope.** Use one host thread and the trainer's own stream. The runtime
+owns AscendCL for the process. The schedule uses packed keys, BF16
+attention logits and separate gate and up projections. It takes one
+224 × 224 frame from each of one to three cameras. External streams,
+cuBLAS algorithm overrides, other precision
+profiles, fused optimizers, distributed training, LoRA, freezing by name,
+soft prompts, image history, policy rollouts and RL are outside this target.
+Leave CUDA-specific `FRT_TRAIN_*` overrides unset. If a device error
+interrupts an optimizer update, create a fresh trainer and restore the last
+complete checkpoint. A rejected backward invalidates the previous gradient.
+
+**Native checks.** CTest registers 22 tests with the public checkpoint.
+Omit the checkpoint option in a fresh build directory for 19 tests.
+The checkpoint adds two loader tests and the training check, and extends
+both patch tests. CTest runs the linear, matmul, patch, action head and
+checkpoint loader checks with `FRT_TRAIN_ASCEND_FP32_MODE` set to 0 and
+4 (ACLNN `cubeMathType` for FP32). BF16 always uses 0. Direct runs default
+to mode 0. The runtime checks the device name at startup.
+
+- `ascend_abi` checks the C ABI defaults and rejects unsupported
+  configurations without loading a model. `ascend_train` runs two steps
+  with the public weights and synthetic inputs. A second trainer restores
+  the first step in memory and uses separate forward/backward and optimizer
+  calls. The test compares the second step's outputs and the bytes of all
+  parameters, gradients and moments.
+- `test_ascend_buffer` checks pinned staging, copies, stream order and FP32
+  addition. `test_ascend_images` checks interleaved RGB bytes mapped to
+  planar normalized BF16 images.
+- `test_ascend_activation` checks GELU, GeGLU, SiLU, gating and scaling
+  in the training schedule. `test_ascend_transformer` covers adaptive
+  RMSNorm, rotary embeddings and the repeated-token embedding gradient.
 - `test_ascend_linear` checks the two projection shapes against a double
   precision reference, rejects a shifted output and checks BF16 bias rounding.
 - `test_ascend_matmul` checks transposed inputs, batched products, row pitch,
@@ -128,12 +216,6 @@ defaults to mode 0. The target checks the device name at startup.
   profile, checks the tied embedding and four parameter round trips, and
   compares the FP32 projection with bias and the BF16 projection without
   bias against the same error bounds used on CUDA.
-
-Omit the checkpoint option in a fresh build directory to run just the fourteen
-synthetic tests. The binaries own the AscendCL lifecycle and use one host
-thread and one stream. This build needs no CUDA toolkit or Python. It
-checks individual regions. The full vision tower, model step, C ABI, Python binding,
-shadow weights and policy replay remain outside this build.
 
 ## 2. Hosts
 
