@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 
 namespace flashrt_train::kernels {
 namespace {
@@ -18,7 +19,10 @@ struct Span {
   size_t size;
 
   Span(const void* p, int64_t n, size_t item) : ptr(p), size(ascend::bytes(n, item)) {
-    if (!p || reinterpret_cast<uintptr_t>(p) % item) throw std::invalid_argument("null or unaligned row operand");
+    const auto address = reinterpret_cast<uintptr_t>(p);
+    if (!p || address % item) throw std::invalid_argument("null or unaligned row operand");
+    if (size > size_t(std::numeric_limits<ptrdiff_t>::max()) || size > std::numeric_limits<uintptr_t>::max() - address)
+      throw std::invalid_argument("row operand span overflow");
   }
   template <typename T>
   Span(const T* p, int64_t n) : Span(p, n, sizeof(T)) {}

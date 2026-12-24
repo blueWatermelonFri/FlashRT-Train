@@ -1,6 +1,7 @@
 // Layout, rounding and accumulation order at the image embedding boundary.
 #include <bit>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -100,6 +101,11 @@ void broadcast(DType dt) {
   x.check("in-place broadcast", ref);
   table.check("table", b);
   reject("accepted table alias", [&] { add(y.t, y.t); });
+  if (dt == DType::BF16) {
+    auto* p = x.t.as<uint16_t>();
+    reject("accepted oversized aliased vector", [&] { kernels::add_bf16(p, p, p, std::numeric_limits<int64_t>::max()); });
+    x.check("rejected vector", ref);
+  }
 }
 
 void sums(DType dt) {
